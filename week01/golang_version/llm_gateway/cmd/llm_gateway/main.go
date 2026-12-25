@@ -16,6 +16,8 @@ import (
 	"github.com/go-kratos/kratos/v3/transport/grpc"
 	"github.com/go-kratos/kratos/v3/transport/http"
 
+	// Loads a local .env file when present; real environment variables win.
+	_ "github.com/joho/godotenv/autoload"
 	_ "go.uber.org/automaxprocs"
 )
 
@@ -79,8 +81,13 @@ func main() {
 	if err := c.Scan(&bc); err != nil {
 		panic(err)
 	}
+	logger.Info("llm config loaded",
+		slog.String("base_url", bc.GetLlm().GetBaseUrl()),
+		slog.Int("models", len(bc.GetLlm().GetModels())),
+		slog.String("prompts_file", bc.GetLlm().GetPromptsFile()),
+	)
 
-	app, cleanup, err := wireApp(bc.Server, bc.Data, logger)
+	app, cleanup, err := wireApp(bc.Server, bc.Data, bc.Llm, logger)
 	if err != nil {
 		panic(err)
 	}

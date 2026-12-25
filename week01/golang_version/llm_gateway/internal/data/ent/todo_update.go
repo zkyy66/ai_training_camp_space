@@ -6,14 +6,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"llm_gateway/internal/biz"
+	"llm_gateway/internal/data/ent/predicate"
+	"llm_gateway/internal/data/ent/todo"
 	"time"
 
 	"entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqlgraph"
 	"entgo.io/ent/schema/field"
-	"llm_gateway/internal/biz"
-	"llm_gateway/internal/data/ent/predicate"
-	"llm_gateway/internal/data/ent/todo"
 )
 
 // TodoUpdate is the builder for updating Todo entities.

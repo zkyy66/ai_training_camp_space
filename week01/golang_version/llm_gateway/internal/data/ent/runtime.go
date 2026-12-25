@@ -3,11 +3,11 @@
 package ent
 
 import (
-	"time"
-
 	"llm_gateway/internal/biz"
 	"llm_gateway/internal/data/ent/schema"
 	"llm_gateway/internal/data/ent/todo"
+	"time"
+
 	"github.com/google/uuid"
 )
 

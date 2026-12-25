@@ -1,7 +1,8 @@
 package server
 
 import (
-	v1 "llm_gateway/api/todo/v1"
+	gatewayv1 "llm_gateway/api/gateway/v1"
+	todov1 "llm_gateway/api/todo/v1"
 	"llm_gateway/internal/conf"
 	"llm_gateway/internal/service"
 
@@ -10,11 +11,15 @@ import (
 )
 
 // NewGRPCServer new a gRPC server.
-func NewGRPCServer(c *conf.Server, todo *service.TodoService) *grpc.Server {
+func NewGRPCServer(c *conf.Server, todo *service.TodoService, gateway *service.GatewayService) *grpc.Server {
 	var opts = []grpc.ServerOption{
 		grpc.Middleware(
 			recovery.Recovery(),
 		),
+		// Translate *biz.GatewayError into gRPC statuses with reason metadata
+		// (Kratos v3 has no gRPC error encoder option).
+		grpc.UnaryInterceptor(gatewayUnaryError),
+		grpc.StreamInterceptor(gatewayStreamError),
 	}
 	if c.Grpc.Network != "" {
 		opts = append(opts, grpc.Network(c.Grpc.Network))
@@ -26,6 +31,7 @@ func NewGRPCServer(c *conf.Server, todo *service.TodoService) *grpc.Server {
 		opts = append(opts, grpc.Timeout(c.Grpc.Timeout.AsDuration()))
 	}
 	srv := grpc.NewServer(opts...)
-	v1.RegisterTodoServiceServer(srv, todo)
+	todov1.RegisterTodoServiceServer(srv, todo)
+	gatewayv1.RegisterGatewayServiceServer(srv, gateway)
 	return srv
 }

@@ -1,10 +1,12 @@
 server:
   http:
     addr: 0.0.0.0:8000
-    timeout: 1s
+    # No server-level timeout: LLM calls and SSE streams can exceed one second.
+    # Per-request deadlines come from LLMRequest.timeout_seconds (default 30s,
+    # max 120s).
   grpc:
     addr: 0.0.0.0:9000
-    timeout: 1s
+    timeout: 60s
 data:
   database:
     driver: mysql
@@ -17,3 +19,29 @@ data:
     addr: ${REDIS_ADDR:127.0.0.1:6379}
     read_timeout: 0.2s
     write_timeout: 0.2s
+llm:
+  # Override with KRATOS_LLM_BASE_URL when pointing at a proxy or mock server.
+  base_url: ${LLM_BASE_URL:https://api.deepseek.com}
+  # API key is read from this environment variable at runtime; never inline it.
+  api_key_env: DEEPSEEK_API_KEY
+  # Shared prompt template library (same JSON sample as the Python version).
+  prompts_file: prompts/templates.json
+  # Total attempts including the first call.
+  max_attempts: 3
+  # Exponential backoff base delay (with jitter) between retryable failures.
+  retry_base_delay: 0.5s
+  # Upstream timeout used when a request omits timeout_seconds.
+  default_timeout: 30s
+  models:
+    - name: deepseek-v4-pro
+      provider_model: deepseek-v4-pro
+      protocol: openai_responses
+      rpm: 60
+      input_price_per_million: 1.0
+      output_price_per_million: 4.0
+    - name: deepseek-v4-flash
+      provider_model: deepseek-flash
+      protocol: anthropic_messages
+      rpm: 60
+      input_price_per_million: 0.8
+      output_price_per_million: 3.2

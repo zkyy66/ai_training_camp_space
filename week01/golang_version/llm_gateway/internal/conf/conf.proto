@@ -8,6 +8,7 @@ import "google/protobuf/duration.proto";
 message Bootstrap {
   Server server = 1;
   Data data = 2;
+  LLM llm = 3;
 }
 
 message Server {
@@ -45,4 +46,36 @@ message Data {
   }
   Database database = 1;
   Redis redis = 2;
+}
+
+// LLM configures the gateway's upstream models, resilience and prompt store.
+message LLM {
+  message Model {
+    // Gateway-facing model name (the `model` field of a request).
+    string name = 1;
+    // Upstream provider model ID.
+    string provider_model = 2;
+    // Upstream protocol: openai_responses or anthropic_messages.
+    string protocol = 3;
+    // Per-model requests-per-minute limit (60s sliding window).
+    int32 rpm = 4;
+    // Billing price in USD per million tokens.
+    double input_price_per_million = 5;
+    double output_price_per_million = 6;
+  }
+
+  // Upstream base URL, e.g. https://api.deepseek.com.
+  string base_url = 1;
+  // Name of the environment variable holding the API key. Never put the key
+  // itself in config.
+  string api_key_env = 2;
+  repeated Model models = 3;
+  // Max attempts including the first one.
+  int32 max_attempts = 4;
+  // Base delay for exponential backoff with jitter.
+  google.protobuf.Duration retry_base_delay = 5;
+  // Path to the external prompt template JSON file.
+  string prompts_file = 6;
+  // Default upstream timeout when a request omits timeout_seconds.
+  google.protobuf.Duration default_timeout = 7;
 }

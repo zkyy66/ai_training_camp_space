@@ -3,27 +3,27 @@
 
 openapi: 3.0.3
 info:
-    title: TodoService API
+    title: GatewayService API
     description: |-
-        TodoService provides a simple CRUD example for managing todo items.
-         It demonstrates unary, server-streaming, and bidirectional-streaming RPCs
-         together with AIP-style list filtering, ordering, and pagination.
+        GatewayService exposes the LLM gateway contract.
+
+         HTTP routes are generated for the unary RPCs. `/v1/llm/stream` is served by
+         a native SSE handler registered in internal/server (Kratos' generated SSE
+         framing is not the `data: {...}` frame the contract requires); StreamLLM is
+         kept here for the gRPC transport.
     version: 0.0.1
 paths:
-    /v1/todos/create:
+    /v1/llm:
         post:
             tags:
-                - TodoService
-            description: |-
-                CreateTodo creates a new todo item and returns the persisted record
-                 with the server-assigned id, created_at, and updated_at populated.
-                 Returns INVALID_ARGUMENT if the request payload fails validation.
-            operationId: TodoService_CreateTodo
+                - GatewayService
+            description: CreateLLMResponse performs a non-streaming LLM call.
+            operationId: GatewayService_CreateLLMResponse
             requestBody:
                 content:
                     application/json:
                         schema:
-                            $ref: '#/components/schemas/todo.v1.Todo'
+                            $ref: '#/components/schemas/gateway.v1.LLMRequest'
                 required: true
             responses:
                 "200":
@@ -31,150 +31,37 @@ paths:
                     content:
                         application/json:
                             schema:
-                                $ref: '#/components/schemas/todo.v1.Todo'
-    /v1/todos/list:
+                                $ref: '#/components/schemas/gateway.v1.LLMResponse'
+    /v1/metrics:
         get:
             tags:
-                - TodoService
+                - GatewayService
             description: |-
-                ListTodos returns a page of todo items, optionally filtered and ordered.
-                 Use the next_page_token from TodoSet to retrieve subsequent pages.
-                 Returns INVALID_ARGUMENT if filter, order_by, or page_token are malformed.
-            operationId: TodoService_ListTodos
-            parameters:
-                - name: pageSize
-                  in: query
-                  description: |-
-                    Optional. Maximum number of todo items to return in a single page.
-                     The server may apply a default and a maximum when unset or out of range.
-                  schema:
-                    type: integer
-                    format: int32
-                - name: pageToken
-                  in: query
-                  description: |-
-                    Optional. Token from a previous response's next_page_token used to fetch
-                     the next page. Leave empty to request the first page.
-                  schema:
-                    type: string
-                - name: filter
-                  in: query
-                  description: |-
-                    Optional. The standard list filter.
-                     Supported fields:
-                        * `title` (i.e. `title:"bug"`)
-                        * `content` (i.e. `content:"docs"`)
-                        * `completed` (i.e. `completed` or `NOT completed`)
-                        * `created_at` range (i.e. `created_at>="2026-01-01T00:00:00Z"`)
-                  schema:
-                    type: string
-                - name: orderBy
-                  in: query
-                  description: |-
-                    Optional. A comma-separated list of fields to order by.
-                     Supported fields:
-                        * `id`
-                        * `title`
-                        * `created_at`
-                        * `updated_at`
-                     Append ` desc` to a field for descending order, e.g. `created_at desc`.
-                     Defaults to ascending order when no direction is supplied.
-                  schema:
-                    type: string
+                GetMetrics returns token, latency, and error statistics grouped by model,
+                 protocol, prompt template, and error code.
+            operationId: GatewayService_GetMetrics
             responses:
                 "200":
                     description: OK
                     content:
                         application/json:
                             schema:
-                                $ref: '#/components/schemas/todo.v1.TodoSet'
-    /v1/todos/sync:
-        post:
-            tags:
-                - TodoService
-            description: |-
-                SyncTodos opens a bidirectional stream for two-way synchronization.
-                 The client sends SyncTodoRequest messages describing local changes, and
-                 the server pushes back TodoEvent messages reflecting the resulting state.
-                 The stream stays open until either side closes it.
-            operationId: TodoService_SyncTodos
-            requestBody:
-                content:
-                    application/json:
-                        schema:
-                            $ref: '#/components/schemas/todo.v1.SyncTodoRequest'
-                required: true
-            responses:
-                "200":
-                    description: OK
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/todo.v1.TodoEvent'
-    /v1/todos/update:
-        put:
-            tags:
-                - TodoService
-            description: |-
-                UpdateTodo applies a partial update to an existing todo item using a
-                 FieldMask. Only the fields listed in update_mask are overwritten; all
-                 other fields are left unchanged.
-                 Returns NOT_FOUND if the target todo does not exist, or
-                 INVALID_ARGUMENT if update_mask references unknown fields.
-            operationId: TodoService_UpdateTodo
-            parameters:
-                - name: updateMask
-                  in: query
-                  description: |-
-                    Set of field paths in todo to overwrite. Fields not listed are left
-                     unchanged. Use a single path of `*` to replace every mutable field.
-                  schema:
-                    type: string
-                    format: field-mask
-            requestBody:
-                content:
-                    application/json:
-                        schema:
-                            $ref: '#/components/schemas/todo.v1.Todo'
-                required: true
-            responses:
-                "200":
-                    description: OK
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/todo.v1.Todo'
-    /v1/todos/watch:
+                                $ref: '#/components/schemas/gateway.v1.MetricsSummary'
+    /v1/prompts:
         get:
             tags:
-                - TodoService
-            description: |-
-                WatchTodos opens a server-side stream that emits a TodoEvent for every
-                 create, update, or delete that matches the supplied filter and ordering.
-                 The stream remains open until the client cancels or the server terminates it.
-            operationId: TodoService_WatchTodos
+                - GatewayService
+            description: ListPrompts lists prompt templates from the external template library.
+            operationId: GatewayService_ListPrompts
             parameters:
-                - name: pageSize
+                - name: name
                   in: query
-                  description: |-
-                    Optional. Maximum number of todo items returned in the initial snapshot
-                     before live events begin streaming.
-                  schema:
-                    type: integer
-                    format: int32
-                - name: pageToken
-                  in: query
-                  description: Optional. Page token used to resume from a prior snapshot.
+                  description: Optional filter by template name.
                   schema:
                     type: string
-                - name: filter
+                - name: version
                   in: query
-                  description: Optional. List filter expression. Same syntax as ListTodosRequest.filter.
-                  schema:
-                    type: string
-                - name: orderBy
-                  in: query
-                  description: Optional. Order specification. Same syntax as ListTodosRequest.order_by.
+                  description: Optional filter by template version.
                   schema:
                     type: string
             responses:
@@ -183,134 +70,236 @@ paths:
                     content:
                         application/json:
                             schema:
-                                $ref: '#/components/schemas/todo.v1.TodoEvent'
-    /v1/todos/{id}:
+                                $ref: '#/components/schemas/gateway.v1.PromptTemplateViewSet'
+    /v1/traces:
         get:
             tags:
-                - TodoService
-            description: |-
-                GetTodo returns a single todo item by its id.
-                 Returns NOT_FOUND if no todo exists with the supplied id.
-            operationId: TodoService_GetTodo
-            parameters:
-                - name: id
-                  in: path
-                  description: Unique identifier of the todo item to retrieve.
-                  required: true
-                  schema:
-                    type: string
+                - GatewayService
+            description: ListTraces returns call audit records.
+            operationId: GatewayService_ListTraces
             responses:
                 "200":
                     description: OK
                     content:
                         application/json:
                             schema:
-                                $ref: '#/components/schemas/todo.v1.Todo'
-        delete:
-            tags:
-                - TodoService
-            description: |-
-                DeleteTodo soft-deletes a todo item by its id. The record is retained by
-                 the server but no longer appears in GetTodo or ListTodos results.
-                 Returns NOT_FOUND if no todo exists with the supplied id.
-            operationId: TodoService_DeleteTodo
-            parameters:
-                - name: id
-                  in: path
-                  description: Unique identifier of the todo item to delete.
-                  required: true
-                  schema:
-                    type: string
-            responses:
-                "200":
-                    description: OK
-                    content: {}
+                                $ref: '#/components/schemas/gateway.v1.CallTraceSet'
 components:
     schemas:
-        todo.v1.SyncTodoRequest:
+        gateway.v1.CallTrace:
             type: object
             properties:
-                action:
+                request_id:
                     type: string
-                    description: The operation to perform. One of `create`, `update`, or `delete`.
-                todo:
-                    allOf:
-                        - $ref: '#/components/schemas/todo.v1.Todo'
-                    description: Payload for `create` and `update` actions. Ignored for `delete`.
-                id:
+                timestamp:
                     type: string
-                    description: Identifier of the target todo. Required for `delete` and `update`.
-                updateMask:
-                    type: string
-                    description: |-
-                        Field mask used by `update` actions to limit which fields are overwritten.
-                         Ignored for `create` and `delete`.
-                    format: field-mask
-            description: |-
-                SyncTodoRequest is a single client message in the SyncTodos bidirectional
-                 stream. The action field selects which operation to perform on the server.
-        todo.v1.Todo:
-            type: object
-            properties:
-                id:
-                    type: string
-                    description: Application-generated UUIDv7 identifier. Read-only on create.
-                title:
-                    type: string
-                    description: Short human-readable title.
-                content:
-                    type: string
-                    description: Detailed description or notes for the todo item.
-                completed:
-                    type: boolean
-                    description: Whether the todo item has been completed.
-                createdAt:
-                    type: string
-                    description: Time at which the todo item was created. Server-assigned, read-only.
                     format: date-time
-                updatedAt:
+                requested_model:
                     type: string
-                    description: Time at which the todo item was last modified. Server-assigned, read-only.
-                    format: date-time
-                status:
+                actual_model:
+                    type: string
+                prompt_name:
+                    type: string
+                prompt_version:
+                    type: string
+                input_tokens:
+                    type: string
+                output_tokens:
+                    type: string
+                cost_usd:
+                    type: number
+                    format: double
+                latency_ms:
+                    type: string
+                first_token_latency_ms:
+                    type: string
+                protocol:
+                    type: string
+                attempts:
                     type: integer
-                    description: |-
-                        Lifecycle state. Server-assigned, read-only: call DeleteTodo to move an
-                         item to TODO_STATUS_DELETED.
-                    format: enum
-            description: Todo is the canonical representation of a todo item.
-        todo.v1.TodoEvent:
+                    format: int32
+                status:
+                    type: string
+                    description: success or failed.
+                error_code:
+                    type: string
+            description: CallTrace is one audit record per gateway call.
+        gateway.v1.CallTraceSet:
             type: object
             properties:
-                action:
-                    type: string
-                    description: The change that occurred. One of `created`, `updated`, or `deleted`.
-                todo:
-                    allOf:
-                        - $ref: '#/components/schemas/todo.v1.Todo'
-                    description: |-
-                        The todo item after the change. For `deleted` events only the id field
-                         is guaranteed to be populated.
-                eventTime:
-                    type: string
-                    description: Time at which the change was observed by the server.
-                    format: date-time
-            description: |-
-                TodoEvent is a server-sent message describing a change to a todo item.
-                 It is emitted by both WatchTodos and SyncTodos streams.
-        todo.v1.TodoSet:
-            type: object
-            properties:
-                todos:
+                traces:
                     type: array
                     items:
-                        $ref: '#/components/schemas/todo.v1.Todo'
-                    description: The page of todo items in the order requested by ListTodosRequest.order_by.
-                nextPageToken:
+                        $ref: '#/components/schemas/gateway.v1.CallTrace'
+            description: CallTraceSet is the response of ListTraces.
+        gateway.v1.LLMRequest:
+            type: object
+            properties:
+                model:
                     type: string
-                    description: |-
-                        Token used to retrieve the next page via ListTodosRequest.page_token.
-                         Empty when there are no more results.
-            description: TodoSet is a paginated collection of todo items returned by ListTodos.
+                messages:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/gateway.v1.PromptMessage'
+                stream:
+                    type: boolean
+                response_schema:
+                    type: object
+                    description: Optional structured output JSON Schema.
+                response_format:
+                    type: object
+                    description: Alias of response_schema, for callers using the OpenAI-style field name.
+                timeout_seconds:
+                    type: number
+                    description: Per-request upstream timeout in seconds. Unset means 30.
+                    format: double
+                prompt:
+                    allOf:
+                        - $ref: '#/components/schemas/gateway.v1.PromptSelection'
+                    description: Optional prompt template reference.
+            description: |-
+                LLMRequest is the shared request for /v1/llm and /v1/llm/stream.
+
+                 Validation rules (enforced at the service boundary):
+                   - model must be a configured gateway model name.
+                   - messages must contain 1..100 entries; role must be system/user/assistant,
+                     content must be 1..10000 characters.
+                   - timeout_seconds, when set, must be in (0, 120]; defaults to 30.
+                   - stream and response_schema / response_format are mutually exclusive.
+                   - response_format is accepted as an alias of response_schema. A wrapper
+                     {"type":"json_schema","json_schema":{"schema":...}} is unwrapped to its
+                     inner schema.
+        gateway.v1.LLMResponse:
+            type: object
+            properties:
+                request_id:
+                    type: string
+                model:
+                    type: string
+                    description: Gateway model name that served the request.
+                content:
+                    type: string
+                parsed:
+                    allOf:
+                        - $ref: '#/components/schemas/google.protobuf.Value'
+                    description: Parsed JSON when structured output was requested and validated.
+                usage:
+                    $ref: '#/components/schemas/gateway.v1.Usage'
+                latency_ms:
+                    type: string
+                attempts:
+                    type: integer
+                    description: Total attempts made, including the first one.
+                    format: int32
+            description: LLMResponse is the reply of a non-streaming LLM call.
+        gateway.v1.MetricsBucket:
+            type: object
+            properties:
+                calls:
+                    type: string
+                success:
+                    type: string
+                failed:
+                    type: string
+                input_tokens:
+                    type: string
+                output_tokens:
+                    type: string
+                total_tokens:
+                    type: string
+                cost_usd:
+                    type: number
+                    format: double
+                avg_latency_ms:
+                    type: number
+                    format: double
+                avg_first_token_latency_ms:
+                    type: number
+                    format: double
+                errors:
+                    type: object
+                    additionalProperties:
+                        type: string
+                    description: Failed call counts keyed by error code.
+            description: MetricsBucket is one aggregation bucket.
+        gateway.v1.MetricsSummary:
+            type: object
+            properties:
+                totals:
+                    $ref: '#/components/schemas/gateway.v1.MetricsBucket'
+                by_model:
+                    type: object
+                    additionalProperties:
+                        $ref: '#/components/schemas/gateway.v1.MetricsBucket'
+                by_protocol:
+                    type: object
+                    additionalProperties:
+                        $ref: '#/components/schemas/gateway.v1.MetricsBucket'
+                by_prompt:
+                    type: object
+                    additionalProperties:
+                        $ref: '#/components/schemas/gateway.v1.MetricsBucket'
+                by_error_code:
+                    type: object
+                    additionalProperties:
+                        type: string
+            description: MetricsSummary is the response of GetMetrics.
+        gateway.v1.PromptMessage:
+            type: object
+            properties:
+                role:
+                    type: string
+                    description: One of system, user, assistant.
+                content:
+                    type: string
+                    description: Message text, 1..10000 characters.
+            description: PromptMessage is one message in the conversation input.
+        gateway.v1.PromptSelection:
+            type: object
+            properties:
+                name:
+                    type: string
+                version:
+                    type: string
+                variables:
+                    type: object
+                    additionalProperties:
+                        type: string
+            description: |-
+                PromptSelection references a stored prompt template by name and version and
+                 supplies the variables used to render ${var} placeholders.
+        gateway.v1.PromptTemplateView:
+            type: object
+            properties:
+                name:
+                    type: string
+                version:
+                    type: string
+                system_template:
+                    type: string
+                variables:
+                    type: array
+                    items:
+                        type: string
+                    description: Placeholder variable names found in system_template.
+            description: PromptTemplateView is one stored template exposed by ListPrompts.
+        gateway.v1.PromptTemplateViewSet:
+            type: object
+            properties:
+                prompts:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/gateway.v1.PromptTemplateView'
+            description: PromptTemplateViewSet is the response of ListPrompts.
+        gateway.v1.Usage:
+            type: object
+            properties:
+                input_tokens:
+                    type: string
+                output_tokens:
+                    type: string
+            description: Usage is the token consumption reported by the upstream provider.
+        google.protobuf.Value:
+            description: Represents a dynamically typed value which can be either null, a number, a string, a boolean, a recursive struct value, or a list of values.
 tags:
-    - name: TodoService
+    - name: GatewayService

@@ -4,12 +4,12 @@ package ent
 
 import (
 	"context"
+	"llm_gateway/internal/data/ent/predicate"
+	"llm_gateway/internal/data/ent/todo"
 
 	"entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqlgraph"
 	"entgo.io/ent/schema/field"
-	"llm_gateway/internal/data/ent/predicate"
-	"llm_gateway/internal/data/ent/todo"
 )
 
 // TodoDelete is the builder for deleting a Todo entity.

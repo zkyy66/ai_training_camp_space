@@ -38,7 +38,11 @@ func NewTodoRepo(data *Data) biz.TodoRepo {
 }
 
 func (r *todoRepo) FindByID(ctx context.Context, id uuid.UUID) (*biz.Todo, error) {
-	po, err := r.data.db.Todo.Query().
+	db, err := r.data.DB()
+	if err != nil {
+		return nil, err
+	}
+	po, err := db.Todo.Query().
 		Where(todo.IDEQ(id), todo.StatusEQ(biz.TodoStatusActive)).
 		Only(ctx)
 	if err != nil {
@@ -58,12 +62,16 @@ func (r *todoRepo) ListTodos(ctx context.Context, opts ...biz.ListOption) ([]*bi
 	if options.Offset < 0 || options.Limit <= 0 {
 		return nil, biz.ErrTodoInvalidArgument
 	}
+	db, err := r.data.DB()
+	if err != nil {
+		return nil, err
+	}
 	// Offset pagination needs a total order, so id is always appended as the
 	// last sort key: without it rows that tie on the requested field may be
 	// returned in a different order per query, duplicating or skipping records
 	// across pages. UUIDv7 ids are time-ordered, so id alone is a sensible
 	// default when the caller asks for nothing.
-	pos, err := r.data.db.Todo.Query().
+	pos, err := db.Todo.Query().
 		Where(todo.StatusEQ(biz.TodoStatusActive)).
 		Where(ents.ApplyFilter(options.Filter)).
 		Order(ents.ApplyOrderBy(options.OrderBy), todo.ByID()).
@@ -81,7 +89,11 @@ func (r *todoRepo) ListTodos(ctx context.Context, opts ...biz.ListOption) ([]*bi
 }
 
 func (r *todoRepo) CreateTodo(ctx context.Context, t *biz.Todo) (*biz.Todo, error) {
-	po, err := r.data.db.Todo.Create().
+	db, err := r.data.DB()
+	if err != nil {
+		return nil, err
+	}
+	po, err := db.Todo.Create().
 		SetTitle(t.Title).
 		SetContent(t.Content).
 		SetCompleted(t.Completed).
@@ -94,8 +106,12 @@ func (r *todoRepo) CreateTodo(ctx context.Context, t *biz.Todo) (*biz.Todo, erro
 }
 
 func (r *todoRepo) UpdateTodo(ctx context.Context, t *biz.Todo) (*biz.Todo, error) {
+	db, err := r.data.DB()
+	if err != nil {
+		return nil, err
+	}
 	// status is not updatable here: it moves only through DeleteTodo.
-	po, err := r.data.db.Todo.UpdateOneID(t.ID).
+	po, err := db.Todo.UpdateOneID(t.ID).
 		Where(todo.StatusEQ(biz.TodoStatusActive)).
 		SetTitle(t.Title).
 		SetContent(t.Content).
@@ -113,7 +129,11 @@ func (r *todoRepo) UpdateTodo(ctx context.Context, t *biz.Todo) (*biz.Todo, erro
 // DeleteTodo soft-deletes a todo by flipping its status to deleted. The row is
 // kept so it stays auditable, and every read path filters it out.
 func (r *todoRepo) DeleteTodo(ctx context.Context, id uuid.UUID) error {
-	affected, err := r.data.db.Todo.Update().
+	db, err := r.data.DB()
+	if err != nil {
+		return err
+	}
+	affected, err := db.Todo.Update().
 		Where(todo.IDEQ(id), todo.StatusEQ(biz.TodoStatusActive)).
 		SetStatus(biz.TodoStatusDeleted).
 		Save(ctx)

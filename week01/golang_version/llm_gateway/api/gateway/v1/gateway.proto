@@ -1,6 +1,210 @@
 syntax = "proto3";
+
 package gateway.v1;
 
-message LLMRequest {
+import "google/api/annotations.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
 
+option go_package = "llm_gateway/api/gateway/v1;v1";
+option java_multiple_files = true;
+option java_package = "gateway.v1";
+option java_outer_classname = "GatewayProto";
+
+// GatewayService exposes the LLM gateway contract.
+//
+// HTTP routes are generated for the unary RPCs. `/v1/llm/stream` is served by
+// a native SSE handler registered in internal/server (Kratos' generated SSE
+// framing is not the `data: {...}` frame the contract requires); StreamLLM is
+// kept here for the gRPC transport.
+service GatewayService {
+  // CreateLLMResponse performs a non-streaming LLM call.
+  rpc CreateLLMResponse (LLMRequest) returns (LLMResponse) {
+    option (google.api.http) = {
+      post: "/v1/llm"
+      body: "*"
+    };
+  }
+
+  // StreamLLM performs a streaming LLM call over gRPC. HTTP callers use
+  // POST /v1/llm/stream instead.
+  rpc StreamLLM (LLMRequest) returns (stream LLMEvent);
+
+  // ListPrompts lists prompt templates from the external template library.
+  rpc ListPrompts (ListPromptsRequest) returns (PromptTemplateViewSet) {
+    option (google.api.http) = {
+      get: "/v1/prompts"
+    };
+  }
+
+  // ListTraces returns call audit records.
+  rpc ListTraces (ListTracesRequest) returns (CallTraceSet) {
+    option (google.api.http) = {
+      get: "/v1/traces"
+    };
+  }
+
+  // GetMetrics returns token, latency, and error statistics grouped by model,
+  // protocol, prompt template, and error code.
+  rpc GetMetrics (GetMetricsRequest) returns (MetricsSummary) {
+    option (google.api.http) = {
+      get: "/v1/metrics"
+    };
+  }
 }
+
+// PromptMessage is one message in the conversation input.
+message PromptMessage {
+  // One of system, user, assistant.
+  string role = 1;
+  // Message text, 1..10000 characters.
+  string content = 2;
+}
+
+// PromptSelection references a stored prompt template by name and version and
+// supplies the variables used to render ${var} placeholders.
+message PromptSelection {
+  string name = 1;
+  string version = 2;
+  map<string, string> variables = 3;
+}
+
+// LLMRequest is the shared request for /v1/llm and /v1/llm/stream.
+//
+// Validation rules (enforced at the service boundary):
+//   - model must be a configured gateway model name.
+//   - messages must contain 1..100 entries; role must be system/user/assistant,
+//     content must be 1..10000 characters.
+//   - timeout_seconds, when set, must be in (0, 120]; defaults to 30.
+//   - stream and response_schema / response_format are mutually exclusive.
+//   - response_format is accepted as an alias of response_schema. A wrapper
+//     {"type":"json_schema","json_schema":{"schema":...}} is unwrapped to its
+//     inner schema.
+message LLMRequest {
+  string model = 1;
+  repeated PromptMessage messages = 2;
+  bool stream = 3;
+  // Optional structured output JSON Schema.
+  google.protobuf.Struct response_schema = 4 [json_name = "response_schema"];
+  // Alias of response_schema, for callers using the OpenAI-style field name.
+  google.protobuf.Struct response_format = 5 [json_name = "response_format"];
+  // Per-request upstream timeout in seconds. Unset means 30.
+  optional double timeout_seconds = 6 [json_name = "timeout_seconds"];
+  // Optional prompt template reference.
+  PromptSelection prompt = 7;
+}
+
+// Usage is the token consumption reported by the upstream provider.
+message Usage {
+  int64 input_tokens = 1 [json_name = "input_tokens"];
+  int64 output_tokens = 2 [json_name = "output_tokens"];
+}
+
+// LLMResponse is the reply of a non-streaming LLM call.
+message LLMResponse {
+  string request_id = 1 [json_name = "request_id"];
+  // Gateway model name that served the request.
+  string model = 2;
+  string content = 3;
+  // Parsed JSON when structured output was requested and validated.
+  google.protobuf.Value parsed = 4;
+  Usage usage = 5;
+  int64 latency_ms = 6 [json_name = "latency_ms"];
+  // Total attempts made, including the first one.
+  int32 attempts = 7;
+}
+
+// LLMEvent is one SSE frame payload for POST /v1/llm/stream.
+//
+// HTTP frames are `data: <json>\n\n` with type:
+//   - content.delta: type + delta
+//   - response.completed: type + model + usage + first_token_latency_ms
+//   - response.failed: type + code + error (the message key is "error" on the
+//     HTTP wire; this message carries it in error_message for gRPC)
+message LLMEvent {
+  // content.delta, response.completed, or response.failed.
+  string type = 1;
+  string delta = 2;
+  string model = 3;
+  Usage usage = 4;
+  optional int64 first_token_latency_ms = 5 [json_name = "first_token_latency_ms"];
+  string code = 6;
+  string error_message = 7 [json_name = "error_message"];
+}
+
+// CallTrace is one audit record per gateway call.
+message CallTrace {
+  string request_id = 1 [json_name = "request_id"];
+  google.protobuf.Timestamp timestamp = 2;
+  string requested_model = 3 [json_name = "requested_model"];
+  string actual_model = 4 [json_name = "actual_model"];
+  string prompt_name = 5 [json_name = "prompt_name"];
+  string prompt_version = 6 [json_name = "prompt_version"];
+  int64 input_tokens = 7 [json_name = "input_tokens"];
+  int64 output_tokens = 8 [json_name = "output_tokens"];
+  double cost_usd = 9 [json_name = "cost_usd"];
+  int64 latency_ms = 10 [json_name = "latency_ms"];
+  optional int64 first_token_latency_ms = 11 [json_name = "first_token_latency_ms"];
+  string protocol = 12;
+  int32 attempts = 13;
+  // success or failed.
+  string status = 14;
+  string error_code = 15 [json_name = "error_code"];
+}
+
+// CallTraceSet is the response of ListTraces.
+message CallTraceSet {
+  repeated CallTrace traces = 1;
+}
+
+// ListTracesRequest is the input for GatewayService.ListTraces.
+message ListTracesRequest {}
+
+// PromptTemplateView is one stored template exposed by ListPrompts.
+message PromptTemplateView {
+  string name = 1;
+  string version = 2;
+  string system_template = 3 [json_name = "system_template"];
+  // Placeholder variable names found in system_template.
+  repeated string variables = 4;
+}
+
+// PromptTemplateViewSet is the response of ListPrompts.
+message PromptTemplateViewSet {
+  repeated PromptTemplateView prompts = 1;
+}
+
+// ListPromptsRequest is the input for GatewayService.ListPrompts.
+message ListPromptsRequest {
+  // Optional filter by template name.
+  optional string name = 1;
+  // Optional filter by template version.
+  optional string version = 2;
+}
+
+// MetricsBucket is one aggregation bucket.
+message MetricsBucket {
+  int64 calls = 1;
+  int64 success = 2;
+  int64 failed = 3;
+  int64 input_tokens = 4 [json_name = "input_tokens"];
+  int64 output_tokens = 5 [json_name = "output_tokens"];
+  int64 total_tokens = 6 [json_name = "total_tokens"];
+  double cost_usd = 7 [json_name = "cost_usd"];
+  optional double avg_latency_ms = 8 [json_name = "avg_latency_ms"];
+  optional double avg_first_token_latency_ms = 9 [json_name = "avg_first_token_latency_ms"];
+  // Failed call counts keyed by error code.
+  map<string, int64> errors = 10;
+}
+
+// MetricsSummary is the response of GetMetrics.
+message MetricsSummary {
+  MetricsBucket totals = 1;
+  map<string, MetricsBucket> by_model = 2 [json_name = "by_model"];
+  map<string, MetricsBucket> by_protocol = 3 [json_name = "by_protocol"];
+  map<string, MetricsBucket> by_prompt = 4 [json_name = "by_prompt"];
+  map<string, int64> by_error_code = 5 [json_name = "by_error_code"];
+}
+
+// GetMetricsRequest is the input for GatewayService.GetMetrics.
+message GetMetricsRequest {}

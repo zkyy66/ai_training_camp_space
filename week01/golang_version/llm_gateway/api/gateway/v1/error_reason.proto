@@ -1,0 +1,46 @@
+syntax = "proto3";
+
+package gateway.v1;
+
+option go_package = "llm_gateway/api/gateway/v1;v1";
+option java_multiple_files = true;
+option java_package = "gateway.v1";
+option objc_class_prefix = "APIGatewayV1";
+
+// ErrorReason enumerates the unified gateway error codes. The HTTP error body
+// is {"detail":{"code":"<lowercase reason>","message":"..."}}; rate limiting
+// additionally sets the Retry-After header.
+enum ErrorReason {
+  GATEWAY_UNSPECIFIED = 0;
+
+  // Request validation.
+  UNKNOWN_MODEL = 1;
+  UNSUPPORTED_COMBINATION = 2;
+  INVALID_REQUEST = 3;
+  STRUCTURED_OUTPUT_UNSUPPORTED = 4;
+
+  // Prompt templates.
+  UNKNOWN_PROMPT_TEMPLATE = 5;
+  MISSING_PROMPT_VARIABLE = 6;
+  PROMPT_TEMPLATE_INVALID = 7;
+
+  // Rate limiting.
+  RATE_LIMITED = 8;
+
+  // Upstream failures.
+  UPSTREAM_RATE_LIMITED = 9;
+  UPSTREAM_TIMEOUT = 10;
+  UPSTREAM_CONNECTION_ERROR = 11;
+  UPSTREAM_SERVER_ERROR = 12;
+  UPSTREAM_BAD_REQUEST = 13;
+  UPSTREAM_STREAM_FAILED = 14;
+
+  // Structured output failures.
+  INVALID_JSON = 15;
+  SCHEMA_VALIDATION_FAILED = 16;
+
+  // Configuration and availability.
+  GATEWAY_MISCONFIGURED = 17;
+  ADAPTER_NOT_REGISTERED = 18;
+  MODEL_UNAVAILABLE = 19;
+}

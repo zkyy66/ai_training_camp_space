@@ -4,13 +4,13 @@ package ent
 
 import (
 	"fmt"
+	"llm_gateway/internal/biz"
+	"llm_gateway/internal/data/ent/todo"
 	"strings"
 	"time"
 
 	"entgo.io/ent"
 	"entgo.io/ent/dialect/sql"
-	"llm_gateway/internal/biz"
-	"llm_gateway/internal/data/ent/todo"
 	"github.com/google/uuid"
 )
 

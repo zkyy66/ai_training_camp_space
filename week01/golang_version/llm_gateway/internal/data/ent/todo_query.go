@@ -5,14 +5,14 @@ package ent
 import (
 	"context"
 	"fmt"
+	"llm_gateway/internal/data/ent/predicate"
+	"llm_gateway/internal/data/ent/todo"
 	"math"
 
 	"entgo.io/ent"
 	"entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqlgraph"
 	"entgo.io/ent/schema/field"
-	"llm_gateway/internal/data/ent/predicate"
-	"llm_gateway/internal/data/ent/todo"
 	"github.com/google/uuid"
 )
 

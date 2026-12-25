@@ -3,11 +3,11 @@
 package todo
 
 import (
+	"llm_gateway/internal/biz"
+	"llm_gateway/internal/data/ent/predicate"
 	"time"
 
 	"entgo.io/ent/dialect/sql"
-	"llm_gateway/internal/biz"
-	"llm_gateway/internal/data/ent/predicate"
 	"github.com/google/uuid"
 )
 

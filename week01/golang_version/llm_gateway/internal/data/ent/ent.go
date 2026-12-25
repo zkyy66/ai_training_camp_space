@@ -6,13 +6,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"llm_gateway/internal/data/ent/todo"
 	"reflect"
 	"sync"
 
 	"entgo.io/ent"
 	"entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqlgraph"
-	"llm_gateway/internal/data/ent/todo"
 )
 
 // ent aliases to avoid import conflicts in user's code.

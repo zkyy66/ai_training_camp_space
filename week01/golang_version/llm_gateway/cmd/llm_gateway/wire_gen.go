@@ -7,23 +7,24 @@
 package main
 
 import (
+	"github.com/go-kratos/kratos/v3"
 	"llm_gateway/internal/biz"
 	"llm_gateway/internal/conf"
 	"llm_gateway/internal/data"
 	"llm_gateway/internal/server"
 	"llm_gateway/internal/service"
-	"github.com/go-kratos/kratos/v3"
 	"log/slog"
 )
 
 import (
+	_ "github.com/joho/godotenv/autoload"
 	_ "go.uber.org/automaxprocs"
 )
 
 // Injectors from wire.go:
 
 // wireApp init kratos application.
-func wireApp(confServer *conf.Server, confData *conf.Data, logger *slog.Logger) (*kratos.App, func(), error) {
+func wireApp(confServer *conf.Server, confData *conf.Data, llm *conf.LLM, logger *slog.Logger) (*kratos.App, func(), error) {
 	dataData, cleanup, err := data.NewData(confData)
 	if err != nil {
 		return nil, nil, err
@@ -31,8 +32,15 @@ func wireApp(confServer *conf.Server, confData *conf.Data, logger *slog.Logger) 
 	todoRepo := data.NewTodoRepo(dataData)
 	todoUsecase := biz.NewTodoUsecase(todoRepo)
 	todoService := service.NewTodoService(todoUsecase)
-	grpcServer := server.NewGRPCServer(confServer, todoService)
-	httpServer := server.NewHTTPServer(confServer, todoService)
+	providerFactory := data.NewProviderFactory(dataData)
+	llmUsecase, err := biz.NewLLMUsecase(llm, providerFactory, logger)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	gatewayService := service.NewGatewayService(llmUsecase)
+	grpcServer := server.NewGRPCServer(confServer, todoService, gatewayService)
+	httpServer := server.NewHTTPServer(confServer, todoService, gatewayService)
 	app := newApp(logger, grpcServer, httpServer)
 	return app, func() {
 		cleanup()

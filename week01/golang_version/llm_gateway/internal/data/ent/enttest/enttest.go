@@ -9,8 +9,9 @@ import (
 	// required by schema hooks.
 	_ "llm_gateway/internal/data/ent/runtime"
 
-	"entgo.io/ent/dialect/sql/schema"
 	"llm_gateway/internal/data/ent/migrate"
+
+	"entgo.io/ent/dialect/sql/schema"
 )
 
 type (
