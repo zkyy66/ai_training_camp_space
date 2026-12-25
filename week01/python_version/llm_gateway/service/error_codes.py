@@ -15,6 +15,7 @@ ERROR_CATALOG: dict[str, ErrorSpec] = {
     "structured_output_unsupported": ErrorSpec(400, "模型不支持 Structured Output"),
     "unknown_prompt_template": ErrorSpec(400, "Prompt 模板不存在"),
     "missing_prompt_variable": ErrorSpec(400, "缺少 Prompt 变量"),
+    "prompt_template_invalid": ErrorSpec(500, "Prompt 模板文件不合法"),
     "rate_limited": ErrorSpec(429, "超过模型调用频率限制"),
     "upstream_rate_limited": ErrorSpec(429, "上游模型限流"),
     "upstream_timeout": ErrorSpec(504, "上游请求超时", True),

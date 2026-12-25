@@ -1,10 +1,11 @@
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from model.schemas import CallTrace,GatewayError,LLMRequest,LLMResponse
+from model.schemas import CallTrace,GatewayError,LLMRequest,LLMResponse,PromptTemplateView
 from model.config import validate_model
 from service.gateway_service import call_with_fallback,stream_with_fallback
 from service.metrics import get_metrics
+from service.prompt_service import list_prompt_templates
 from service.trace_service import CALL_TRACES
 
 app = FastAPI(title="Agent LLM Gateway", version="0.0.1")
@@ -44,6 +45,12 @@ async def create_stream(request: LLMRequest) -> StreamingResponse:
         raise GatewayError("unsupported_combination", "流式输出不支持 response_schema", 400)
     validate_model(request.model, None)
     return StreamingResponse(stream_with_fallback(request), media_type="text/event-stream")
+
+
+@app.get("/v1/prompts", response_model=list[PromptTemplateView])
+async def list_prompts(name: str | None = None, version: str | None = None) -> list[PromptTemplateView]:
+    # 暴露外置模板库中可用的模板、版本与变量，便于验收「模板存储」。
+    return list_prompt_templates(name=name, version=version)
 
 
 @app.get("/v1/traces", response_model=list[CallTrace])

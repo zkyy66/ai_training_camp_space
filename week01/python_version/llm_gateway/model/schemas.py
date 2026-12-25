@@ -22,6 +22,14 @@ class PromptTemplate(BaseModel):
     version:str
     system_template:str
 
+class PromptTemplateView(BaseModel):
+    # 对外展示模板及其所需变量，便于验收「模板存储」与版本引用。
+    model_config = ConfigDict(extra="forbid")
+    name:str
+    version:str
+    system_template:str
+    variables:list[str]
+
 class LLMRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     model:str = Field(min_length=1,max_length=100)

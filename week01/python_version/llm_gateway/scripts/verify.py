@@ -100,20 +100,57 @@ class Verifier:
                 self.record(f"结构化输出 · {model} · {field}", ok, f"status={r.status_code} parsed={d.get('parsed')}")
 
     async def check_prompt(self) -> None:
-        for model in MODELS:
-            r = await self.client.post(
-                "/v1/llm",
-                json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": "只说：收到"}],
-                    "prompt": {
-                        "name": "knowledge_decision",
-                        "version": "v1",
-                        "variables": {"product_name": "验收系统"},
-                    },
+        templates = (await self.client.get("/v1/prompts")).json()
+        keys = {(t["name"], t["version"]) for t in templates}
+        ok_list = (
+            len(templates) >= 3
+            and {("knowledge_decision", "v1"), ("knowledge_decision", "v2"), ("support_reply", "v1")} <= keys
+            and all(t["variables"] for t in templates)
+            and any("audience" in t["variables"] for t in templates if t["version"] == "v2")
+        )
+        self.record("提示词模板存储 · /v1/prompts", ok_list, f"count={len(templates)} keys={sorted(keys)}")
+
+        filtered = (await self.client.get("/v1/prompts", params={"name": "knowledge_decision"})).json()
+        ok_filter = len(filtered) == 2 and all(t["name"] == "knowledge_decision" for t in filtered)
+        self.record("提示词模板过滤 · /v1/prompts?name=", ok_filter, f"count={len(filtered)}")
+
+        prompts = [
+            ("v1", {"name": "knowledge_decision", "version": "v1", "variables": {"product_name": "验收系统"}}),
+            (
+                "v2",
+                {
+                    "name": "knowledge_decision",
+                    "version": "v2",
+                    "variables": {"product_name": "验收系统", "audience": "内部运营", "tone": "简洁"},
                 },
-            )
-            self.record(f"提示词模板引用 · {model}", r.status_code == 200, f"status={r.status_code} content={r.json().get('content')!r}")
+            ),
+        ]
+        for model in MODELS:
+            for version, selection in prompts:
+                r = await self.client.post(
+                    "/v1/llm",
+                    json={
+                        "model": model,
+                        "messages": [{"role": "user", "content": "只说：收到"}],
+                        "prompt": selection,
+                    },
+                )
+                self.record(
+                    f"提示词模板引用 · {model} · {version}",
+                    r.status_code == 200,
+                    f"status={r.status_code} content={r.json().get('content')!r}",
+                )
+
+        r = await self.client.post(
+            "/v1/llm",
+            json={
+                "model": MODELS[0],
+                "messages": [{"role": "user", "content": "只说：收到"}],
+                "prompt": {"name": "knowledge_decision", "version": "v2", "variables": {"product_name": "验收系统"}},
+            },
+        )
+        ok_missing = r.status_code == 400 and r.json().get("detail", {}).get("code") == "missing_prompt_variable"
+        self.record("提示词缺变量校验", ok_missing, f"status={r.status_code} code={r.json().get('detail', {}).get('code')}")
 
     async def check_observability(self) -> None:
         traces = (await self.client.get("/v1/traces")).json()
@@ -122,7 +159,8 @@ class Verifier:
         ok_traces = (
             len(traces) >= 10
             and protocols == {"openai_responses", "anthropic_messages"}
-            and all(t["input_tokens"] > 0 for t in traces)
+            and all(t["input_tokens"] > 0 for t in traces if t["status"] == "success")
+            and any(t["error_code"] == "missing_prompt_variable" for t in traces)
             and any(t["first_token_latency_ms"] is not None for t in traces)
         )
         self.record("可观测 · /v1/traces", ok_traces, f"count={len(traces)} protocols={sorted(protocols)}")
@@ -132,6 +170,7 @@ class Verifier:
             and set(metrics["by_model"]) == set(MODELS)
             and set(metrics["by_protocol"]) == {"openai_responses", "anthropic_messages"}
             and "knowledge_decision:v1" in metrics["by_prompt"]
+            and "knowledge_decision:v2" in metrics["by_prompt"]
             and metrics["by_protocol"]["openai_responses"]["avg_first_token_latency_ms"] is not None
             and metrics["by_protocol"]["anthropic_messages"]["avg_first_token_latency_ms"] is not None
         )

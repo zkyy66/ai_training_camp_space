@@ -51,6 +51,7 @@ EOF
 |---|---|---|
 | POST | `/v1/llm` | 非流式调用，`response_model=LLMResponse` |
 | POST | `/v1/llm/stream` | SSE 流式，事件为 `content.delta` / `response.completed` / `response.failed` |
+| GET | `/v1/prompts` | 外置模板库中的模板、版本与 `${var}` 变量，支持 `?name=` / `?version=` 过滤 |
 | GET | `/v1/traces` | 每次调用的审计记录（含 token、成本、延迟、TTFT、协议、模板版本） |
 | GET | `/v1/metrics` | 按模型 / 协议 / 模板 / 错误码分类统计 token、成本、延迟、TTFT |
 
@@ -97,9 +98,14 @@ curl -s -X POST http://127.0.0.1:8000/v1/llm \
   }'
 ```
 
-### 4. 提示词版本引用与变量替换
+### 4. 提示词模板存储、版本引用与变量替换
 
 ```bash
+# 查看外置模板库（可按 name / version 过滤）
+curl -s http://127.0.0.1:8000/v1/prompts
+curl -s "http://127.0.0.1:8000/v1/prompts?name=knowledge_decision"
+
+# 引用 v1
 curl -s -X POST http://127.0.0.1:8000/v1/llm \
   -H "Content-Type: application/json" \
   -d '{
@@ -107,9 +113,18 @@ curl -s -X POST http://127.0.0.1:8000/v1/llm \
     "messages":[{"role":"user","content":"只说：收到"}],
     "prompt":{"name":"knowledge_decision","version":"v1","variables":{"product_name":"示例系统"}}
   }'
+
+# 引用 v2（多变量）
+curl -s -X POST http://127.0.0.1:8000/v1/llm \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model":"deepseek-v4-pro",
+    "messages":[{"role":"user","content":"只说：收到"}],
+    "prompt":{"name":"knowledge_decision","version":"v2","variables":{"product_name":"示例系统","audience":"内部运营","tone":"简洁"}}
+  }'
 ```
 
-内置模板在 `model/config.py` 的 `PROMPT_TEMPLATES` 中按 `(name, version)` 索引，使用 `${var}` 占位符。
+模板外置在 `prompts/templates.json`，由 `service/prompt_service.py` 按 `(name, version)` 加载索引，使用 `${var}` 占位符；内置 `knowledge_decision:v1`、`knowledge_decision:v2`、`support_reply:v1` 三个样例，可直接在 JSON 中增删模板或版本。
 
 ### 5. 可观测数据
 
@@ -139,14 +154,15 @@ done
 .venv/bin/python scripts/verify.py
 ```
 
-最近一次运行结果：**14/14 通过**。
+最近一次运行结果：**19/19 通过**。
 
 ## 五、项目结构
 
 ```
-api/main.py                      FastAPI 入口、统一错误码处理、/v1/metrics
-model/config.py                  模型配置、协议类型、RPM、提示词模板、计费
-model/schemas.py                 Pydantic 请求/响应/Trace 模型、GatewayError
+api/main.py                      FastAPI 入口、统一错误码处理、/v1/prompts、/v1/metrics
+model/config.py                  模型配置、协议类型、RPM、计费
+model/schemas.py                 Pydantic 请求/响应/模板/Trace 模型、GatewayError
+prompts/templates.json           外置提示词模板库（多模板、多版本、${var} 占位符）
 service/adapters/base.py         Provider 抽象接口、StreamResult、UpstreamError
 service/adapters/factory.py      适配器注册表与工厂（按 protocol 路由）
 service/adapters/common.py       httpx 直调、异常归一化、SSE 解析、TTFT 计时
@@ -158,6 +174,7 @@ service/rate_limit.py            按模型独立的 60 秒滑动窗口
 service/retry.py                 指数退避重试
 service/metrics.py               分类统计聚合
 service/trace_service.py         调用审计落内存并打日志
+service/prompt_service.py        外置模板加载、列表查询与变量替换
 scripts/verify.py                六大功能验收脚本
 ```
 
@@ -175,7 +192,7 @@ scripts/verify.py                六大功能验收脚本
 | 统一抽象层 | `Provider` Protocol 已定义 `complete` / `stream`，方向正确，但 `gateway_service.py` 直接 `from openai import ...` 判异常，抽象被漏穿 | 异常归一化到 `GatewayError` / `UpstreamError`，`gateway_service` 不 import 任何厂商 SDK | ✅ 已落地 |
 | 流式 SSE | 已有 `encode_sse` + `stream_with_fallback`，只解 Chat Completions 的 delta；流式 usage 写死 0、没有首 Token 延迟 | 两套适配器各自把上游事件流翻译成统一 `content.delta`；末尾事件带回真实 usage 和 TTFT | ✅ 已落地 |
 | 结构化输出 | 请求字段叫 `response_schema`（不是 `response_format`），且 `extra="forbid"`；支持 `json_schema` / `json_object` + `jsonschema.validate` 兜底 | 兼容 `response_format` 字段名；Responses 用 `text.format`，Anthropic 用 `output_format` / 提示约束 + 网关层校验 | ✅ 已落地（另加系统级 schema 约束） |
-| 提示词版本管理 | `PROMPT_TEMPLATES` 硬编码在 `config.py`，仅 `knowledge_decision v1`；`${var}` 变量替换、版本引用已可用 | 模板外置成 JSON / 独立模块，补多版本样例；加 `/v1/prompts` 便于验收证明「模板存储」 | ⚠️ 部分完成：保留模板注册表与 `${var}` 替换，trace / metrics 记录模板版本；**模板外置、多版本样例与 `/v1/prompts` 未实现**（仍在 `model/config.py`，仅 `knowledge_decision v1`） |
+| 提示词版本管理 | `PROMPT_TEMPLATES` 硬编码在 `config.py`，仅 `knowledge_decision v1`；`${var}` 变量替换、版本引用已可用 | 模板外置成 JSON / 独立模块，补多版本样例；加 `/v1/prompts` 便于验收证明「模板存储」 | ✅ 已落地：`prompts/templates.json` 外置 3 个样例（含 `knowledge_decision` v1/v2），`service/prompt_service.py` 加载与渲染，`GET /v1/prompts` 查询，trace / metrics 记录模板版本 |
 | 可观测性 | `CALL_TRACES` 内存列表 + `logger.info`，有单次 token / cost / latency；没有分类统计、没有 TTFT | `CallTrace` 加 `first_token_latency_ms`；新增 `/v1/metrics` 按 model / 协议 / 模板 / 状态汇总 token、延迟、成本 | ✅ 已落地（并加 `protocol`） |
 | 韧性基础 | `is_retryable` 只认 OpenAI SDK 异常；重试 `range(2)` 即仅 2 次尝试、固定 `sleep(0.1)`；完全没有限流和 429 | 统一错误码表 + 指数退避（带 jitter）+ 按 model 独立令牌桶 / 滑动窗口，超限返回 HTTP 429 + `Retry-After` | ✅ 已落地（60 秒滑动窗口） |
 
@@ -201,7 +218,7 @@ scripts/verify.py                六大功能验收脚本
 ### C. 目标架构
 
 ```
-FastAPI 入口 (/v1/llm, /v1/llm/stream, /v1/traces, /v1/metrics)
+FastAPI 入口 (/v1/llm, /v1/llm/stream, /v1/prompts, /v1/traces, /v1/metrics)
   ↓
 横切层：按模型限流(429) · 指数退避重试(≤3) · 统一错误码 · Token / TTFT 采集
   ↓
@@ -224,4 +241,4 @@ OpenAI Responses Adapter        Anthropic Messages Adapter
 1. ✅ 配置 + 适配器抽象与工厂
 2. ✅ 两个协议适配器（含异常归一化、usage、TTFT）
 3. ✅ 横切层（限流、退避重试、统一错误码、metrics 统计）
-4. ✅ README（启动指南 + curl 示例）+ 覆盖全部功能点的验证脚本（`scripts/verify.py`，14/14 通过）
+4. ✅ README（启动指南 + curl 示例）+ 覆盖全部功能点的验证脚本（`scripts/verify.py`，19/19 通过）

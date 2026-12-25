@@ -2,8 +2,9 @@ from typing import Literal,Any
 from dataclasses import dataclass
 from pathlib import Path
 import os
-from model.schemas import PromptTemplate,Usage,GatewayError
+from model.schemas import Usage,GatewayError
 from service.adapters.base import ProtocolType,Provider
+from service.prompt_service import PROMPT_TEMPLATES
 
 # 从项目根目录的 .env 加载凭据与端点配置，密钥不写进源码。
 try:
@@ -46,14 +47,6 @@ MODEL_CONFIGS = {
         rpm=int(os.getenv("FLASH_RPM", "60")),
     ),
 }
-PROMPT_TEMPLATES = {
-    ("knowledge_decision", "v1"): PromptTemplate(
-        name="knowledge_decision",
-        version="v1",
-        system_template="你是${product_name}的知识库决策器。资料不足时搜索，资料充分时结束回答。不得编造制度内容。",
-    )
-}
-
 # 示意单价（USD / 百万 Token），实际计费以官方价格校准。
 PRICE_PER_MILLION = {
     "deepseek-v4-pro": {"input": 1.0, "output": 4.0},
