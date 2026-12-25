@@ -131,19 +131,163 @@ data: {"type":"response.completed","model":"deepseek-v4-pro","usage":{"input_tok
 - **首帧前出错**：响应头不落盘，按统一错误信封返回 HTTP 状态码 + `{"detail":{"code","message"}}`（例如未知模型 400、限流 429 + `Retry-After`、首块前上游失败 504/502），不会先 200 再发失败帧。
 - **首帧后出错**：不再重试，发一帧 `response.failed` 后正常结束流；trace 记为失败。
 
-### 运行与验收
+### 运行
 
 ```bash
 # 编译并启动（本地 .env 提供 DEEPSEEK_API_KEY）
 go build -o bin/llm_gateway ./cmd/llm_gateway
 ./bin/llm_gateway -conf ./configs
+```
 
-# 真实 SSE
+### curl 示例
+
+5 个 HTTP 接口全部可用，路径与请求字段和 Python 版一致；`/v1/prompts`、`/v1/traces` 返回包装对象（`{"prompts":[...]}` / `{"traces":[...]}`），`/v1/metrics` 结构相同。
+
+#### 1. 两个模型非流式（`POST /v1/llm`）
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/v1/llm \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-v4-pro","messages":[{"role":"user","content":"只说：你好"}]}'
+
+curl -s -X POST http://127.0.0.1:8000/v1/llm \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"只说：你好"}]}'
+```
+
+#### 2. 流式 SSE（`POST /v1/llm/stream`）
+
+```bash
 curl -N -X POST http://127.0.0.1:8000/v1/llm/stream \
   -H "Content-Type: application/json" \
   -d '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"只说：你好世界"}]}'
+```
 
-# 验收脚本（只用 Python 3 标准库；25 项检查）
+末尾 `response.completed` 帧带 `usage` 与 `first_token_latency_ms`；帧格式见上一节。
+
+#### 3. 结构化输出（`response_schema` / `response_format` 均可）
+
+```bash
+# response_schema（直接给 JSON Schema）
+curl -s -X POST http://127.0.0.1:8000/v1/llm \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model":"deepseek-v4-pro",
+    "messages":[{"role":"user","content":"返回JSON：名字小明，年龄18"}],
+    "response_schema":{
+      "type":"object",
+      "properties":{"name":{"type":"string"},"age":{"type":"integer"}},
+      "required":["name","age"],
+      "additionalProperties":false
+    }
+  }'
+
+# response_format（json_schema 包装，service 层会拆包成 response_schema）
+curl -s -X POST http://127.0.0.1:8000/v1/llm \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model":"deepseek-v4-flash",
+    "messages":[{"role":"user","content":"返回JSON：名字小明，年龄18"}],
+    "response_format":{
+      "type":"json_schema",
+      "json_schema":{"name":"person","strict":true,"schema":{
+        "type":"object",
+        "properties":{"name":{"type":"string"},"age":{"type":"integer"}},
+        "required":["name","age"],
+        "additionalProperties":false
+      }}
+    }
+  }'
+```
+
+两个模型都会返回 `parsed={"name":"小明","age":18}`。
+
+#### 4. 提示词模板（`GET /v1/prompts` + 请求里的 `prompt` 字段）
+
+```bash
+# 列出外置模板库（可按 name / version 过滤，返回 {"prompts":[...]}）
+curl -s http://127.0.0.1:8000/v1/prompts
+curl -s "http://127.0.0.1:8000/v1/prompts?name=knowledge_decision"
+
+# 引用 v1
+curl -s -X POST http://127.0.0.1:8000/v1/llm \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model":"deepseek-v4-flash",
+    "messages":[{"role":"user","content":"只说：收到"}],
+    "prompt":{"name":"knowledge_decision","version":"v1","variables":{"product_name":"示例系统"}}
+  }'
+
+# 引用 v2（多变量）
+curl -s -X POST http://127.0.0.1:8000/v1/llm \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model":"deepseek-v4-pro",
+    "messages":[{"role":"user","content":"只说：收到"}],
+    "prompt":{"name":"knowledge_decision","version":"v2","variables":{"product_name":"示例系统","audience":"内部运营","tone":"简洁"}}
+  }'
+
+# 缺变量 → 400 missing_prompt_variable；未知模板 → 400 unknown_prompt_template
+curl -s -X POST http://127.0.0.1:8000/v1/llm \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model":"deepseek-v4-pro",
+    "messages":[{"role":"user","content":"只说：收到"}],
+    "prompt":{"name":"knowledge_decision","version":"v2","variables":{"product_name":"示例系统"}}
+  }'
+```
+
+#### 5. 可观测数据（`GET /v1/traces`、`GET /v1/metrics`）
+
+```bash
+curl -s http://127.0.0.1:8000/v1/traces
+curl -s http://127.0.0.1:8000/v1/metrics
+```
+
+`/v1/traces` 返回 `{"traces":[...]}`；`/v1/metrics` 返回 `totals` / `by_model` / `by_protocol` / `by_prompt` / `by_error_code`。
+
+#### 6. 错误契约与 429 限流
+
+```bash
+# 未知模型 → 400 unknown_model（统一错误信封）
+curl -s -i -X POST http://127.0.0.1:8000/v1/llm \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}'
+
+# 流式入口同样：预检错误直接给 HTTP 状态码 + JSON，不会先 200 再发失败帧
+curl -s -i -X POST http://127.0.0.1:8000/v1/llm/stream \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}'
+```
+
+限流验证需要一个低阈值实例（改临时配置里的 `rpm`，把 pro 调成 2，flash 不动；`.env` 由当前目录加载，所以仍在项目目录内启动）：
+
+```bash
+mkdir -p /tmp/llm-gateway-rpm2
+python3 - <<'PY'
+src = open("configs/config.yaml").read()
+first = src.replace("rpm: 60", "rpm: 2", 1)
+open("/tmp/llm-gateway-rpm2/config.yaml", "w").write(first)
+PY
+./bin/llm_gateway -conf /tmp/llm-gateway-rpm2 &
+
+# pro 连发 3 次：200 / 200 / 429，429 带 Retry-After: 60
+for i in 1 2 3; do
+  curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8000/v1/llm \
+    -H "Content-Type: application/json" \
+    -d '{"model":"deepseek-v4-pro","messages":[{"role":"user","content":"hi"}]}'
+done
+
+# flash 不受影响：仍为 200
+curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8000/v1/llm \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}]}'
+```
+
+### 验收脚本
+
+```bash
+# 只用 Python 3 标准库；25 项检查
 python3 scripts/verify.py                # 真实 DeepSeek 19 项 + 假上游韧性 6 项
 python3 scripts/verify.py --skip-real    # 无密钥时只跑假上游：限流 / 重试 / 流式失败
 python3 scripts/verify.py --bin ./bin/llm_gateway   # 复用已编译二进制
