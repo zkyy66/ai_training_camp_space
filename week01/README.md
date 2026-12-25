@@ -165,8 +165,11 @@ EOF
 ```bash
 cd week01/golang_version/llm_gateway
 
-# 1. 凭据（godotenv 自动读取当前目录的 .env）
-printf 'DEEPSEEK_API_KEY=你的密钥\n' > .env
+# 1. 凭据（在当前项目目录建 .env，godotenv 自动读取；baseUrl 变量名是 LLM_BASE_URL）
+cat > .env <<'EOF'
+DEEPSEEK_API_KEY=你的密钥
+LLM_BASE_URL=https://api.deepseek.com
+EOF
 
 # 2. 启动（HTTP :8000，gRPC :9000）
 go run ./cmd/llm_gateway -conf ./configs
