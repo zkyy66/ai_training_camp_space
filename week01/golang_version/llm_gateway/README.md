@@ -6,7 +6,7 @@
 > - 第 ② 步：`biz` 接口与 DO、双协议适配器（OpenAI Responses / Anthropic Messages）与工厂（`docs/step2-changes.md`）
 > - 第 ③ 步：限流、指数退避重试、模板渲染、结构化校验、trace / metrics、service 校验与统一错误信封（`docs/step3-changes.md`）
 > - 第 ④ 步：原生 SSE handler（`POST /v1/llm/stream`）、gRPC 错误映射、验收脚本、README（`docs/step4-changes.md`）
-> - 评审修复：统一入口 `POST /v1/llm` 按 `stream` 分派 SSE、流式成功终态、用量分类与 `usage_known`、退避抖动上限、流式预检、限流窗口可配置与恢复（`docs/step5-review-fixes.md`、`../review_feedback_analysis.md`）
+> - 评审修复：统一入口 `POST /v1/llm` 按 `stream` 分派 SSE、流式成功终态、用量分类与 `usage_known`、退避抖动上限、流式预检、限流窗口可配置与恢复（`docs/step5-review-fixes.md`、`../../评审反馈修复变更说明.md`、`../../作业评审反馈与问题核实及分析.md`）
 
 ## 一、目标与现状
 
@@ -99,7 +99,7 @@
 2. ✅ `biz` 声明 `LLMProvider` / `ProviderFactory` 接口、DO 与 `GatewayError`；`data` 实现两个协议适配器（异常归一化、SSE、usage、TTFT）并注册进 `NewProviderFactory`，单测与真实接口均验证通过。
 3. ✅ `biz` 编排限流 / 指数退避 / 模板 / metrics；`service` 加参数校验、错误码映射与自定义 `ErrorEncoder`；补齐 4 个非流式接口（见 `docs/step3-changes.md`）。
 4. ✅ 原生 SSE handler、gRPC 错误映射、验收脚本（对照 Python 版覆盖六大功能，另含限流 / 重试 / 流式失败用例）、更新 README（见 `docs/step4-changes.md`）。
-5. ✅ 评审反馈修复：统一入口分派、流式成功终态、用量明细与 `usage_known`、退避抖动上限、流式预检、限流窗口可配置与恢复断言（见 `docs/step5-review-fixes.md`）。
+5. ✅ 评审反馈修复：统一入口分派、流式成功终态、用量明细与 `usage_known`、退避抖动上限、流式预检、限流窗口可配置与恢复断言（见 `docs/step5-review-fixes.md`，双版本合并说明见 `../../评审反馈修复变更说明.md`）。
 
 ## 七、Go 版落地结果与验收
 
