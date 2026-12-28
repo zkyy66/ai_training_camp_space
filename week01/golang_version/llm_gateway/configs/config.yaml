@@ -29,7 +29,10 @@ llm:
   # Total attempts including the first call.
   max_attempts: 3
   # Exponential backoff base delay (with jitter) between retryable failures.
+  # Jitter stays within [cap/2, cap] where cap = retry_base_delay * 2^(attempt-1).
   retry_base_delay: 0.5s
+  # Sliding window length for the per-model rpm limit (default 60s).
+  rate_window: 60s
   # Upstream timeout used when a request omits timeout_seconds.
   default_timeout: 30s
   models:

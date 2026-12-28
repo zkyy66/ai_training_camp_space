@@ -23,6 +23,7 @@ ERROR_CATALOG: dict[str, ErrorSpec] = {
     "upstream_server_error": ErrorSpec(502, "上游服务错误", True),
     "upstream_bad_request": ErrorSpec(400, "上游请求被拒绝"),
     "upstream_stream_failed": ErrorSpec(502, "上游流式响应失败", True),
+    "upstream_stream_incomplete": ErrorSpec(502, "上游流式响应未正常结束", True),
     "invalid_json": ErrorSpec(502, "模型没有返回合法 JSON"),
     "schema_validation_failed": ErrorSpec(502, "模型结果不符合 response_schema"),
     "gateway_misconfigured": ErrorSpec(503, "Gateway 模型凭据未配置"),

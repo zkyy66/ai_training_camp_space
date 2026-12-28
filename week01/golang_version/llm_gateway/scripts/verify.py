@@ -14,9 +14,15 @@
    流式 SSE 与首 Token 延迟、结构化输出（response_schema / response_format）、
    提示词模板存储与引用、traces / metrics 可观测性、错误契约。
 2. 韧性阶段（内置假 DeepSeek 上游，提供 /responses 与 /anthropic/v1/messages）：
-   提示词里带特定标记时触发 503 或流内失败，用来验证按模型独立限流（429 +
-   Retry-After）、指数退避重试（3 次总尝试）、流式首块前重试、首块后流内
-   response.failed，以及流式入口的预检错误（HTTP 状态码 + JSON 错误体）。
+   提示词里带特定标记时触发 503、流内失败、缺少成功终态或截断，用来验证：
+   - 按模型独立限流（429 + Retry-After）、可配置窗口（rate_window）过期后恢复；
+   - 指数退避重试（3 次总尝试，等待落在当次上限内），持续失败 trace 保留
+     attempts=3 与 usage_known=false；
+   - 流式首块前重试、首块后流内 response.failed；
+   - 流式缺少成功终态（response.completed / message_stop）或 response.incomplete
+     归为 upstream_stream_incomplete（首块前重试、首块后流内失败，保留已收用量）；
+   - 统一入口 POST /v1/llm 支持 stream=true 走 SSE，以及流式预检错误返回
+     HTTP 状态码 + JSON 错误体。
 """
 
 from __future__ import annotations
@@ -50,8 +56,13 @@ REAL_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.deepseek.com")
 MARKER_FAIL_TWICE = "FAIL_TWICE_ONCE"
 MARKER_FAIL_TWICE_STREAM = "FAIL_TWICE_STREAM"
 MARKER_FAIL_AFTER_DELTA = "FAIL_AFTER_DELTA"
+MARKER_FAIL_ALWAYS = "FAIL_ALWAYS"
+# 流式缺少成功终态：首块后截断（已在流内输出了文本）与首块前截断（可重试）。
+MARKER_STREAM_EOF_AFTER_DELTA = "STREAM_EOF_AFTER_DELTA"
+MARKER_STREAM_EOF_BEFORE_DELTA = "STREAM_EOF_BEFORE_DELTA"
 MOCK_UPSTREAM_FAILURES = 2
 RETRY_BASE_DELAY_SECONDS = 0.2
+RATE_WINDOW_SECONDS = 1.0
 
 CONFIG_TEMPLATE = """server:
   http:
@@ -65,6 +76,7 @@ llm:
   prompts_file: prompts/templates.json
   max_attempts: 3
   retry_base_delay: {retry_base_delay}s
+  rate_window: {rate_window}s
   default_timeout: 30s
   models:
     - name: deepseek-v4-pro
@@ -182,14 +194,24 @@ def _extract_text(path: str, payload: dict) -> str:
 def _openai_completion(text: str) -> dict:
     return {
         "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}],
-        "usage": {"input_tokens": 8, "output_tokens": 4},
+        "usage": {
+            "input_tokens": 8,
+            "output_tokens": 4,
+            "input_tokens_details": {"cached_tokens": 3},
+            "output_tokens_details": {"reasoning_tokens": 1},
+        },
     }
 
 
 def _anthropic_completion(text: str) -> dict:
     return {
         "content": [{"type": "text", "text": text}],
-        "usage": {"input_tokens": 8, "output_tokens": 4},
+        "usage": {
+            "input_tokens": 8,
+            "output_tokens": 4,
+            "cache_read_input_tokens": 2,
+            "cache_creation_input_tokens": 1,
+        },
     }
 
 
@@ -199,10 +221,29 @@ def _openai_stream_events(marker: str | None) -> list[dict]:
             {"type": "response.output_text.delta", "delta": "前"},
             {"type": "response.failed", "response": {"error": {"message": "mock stream broken"}}},
         ]
+    if marker == MARKER_STREAM_EOF_AFTER_DELTA:
+        # response.incomplete 明确不是成功终态，且发生在已输出文本之后。
+        return [
+            {"type": "response.output_text.delta", "delta": "前"},
+            {"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}}},
+        ]
+    if marker == MARKER_STREAM_EOF_BEFORE_DELTA:
+        # 只发 response.created 就 EOF：缺少 response.completed，可重试。
+        return [{"type": "response.created"}]
     return [
         {"type": "response.output_text.delta", "delta": "mock-"},
         {"type": "response.output_text.delta", "delta": "ok"},
-        {"type": "response.completed", "response": {"usage": {"input_tokens": 5, "output_tokens": 2}}},
+        {
+            "type": "response.completed",
+            "response": {
+                "usage": {
+                    "input_tokens": 5,
+                    "output_tokens": 2,
+                    "input_tokens_details": {"cached_tokens": 3},
+                    "output_tokens_details": {"reasoning_tokens": 1},
+                }
+            },
+        },
     ]
 
 
@@ -212,10 +253,34 @@ def _anthropic_stream_events(marker: str | None) -> list[dict]:
             {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "前"}},
             {"type": "error", "error": {"message": "mock stream broken"}},
         ]
+    if marker == MARKER_STREAM_EOF_AFTER_DELTA:
+        # message_start 已报告 input/cache 用量，但缺少 message_stop 就 EOF。
+        return [
+            {
+                "type": "message_start",
+                "message": {"usage": {"input_tokens": 5, "output_tokens": 0, "cache_read_input_tokens": 2}},
+            },
+            {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "前"}},
+        ]
+    if marker == MARKER_STREAM_EOF_BEFORE_DELTA:
+        return [
+            {"type": "message_start", "message": {"usage": {"input_tokens": 5, "output_tokens": 0}}},
+        ]
     return [
-        {"type": "message_start", "message": {"usage": {"input_tokens": 5, "output_tokens": 0}}},
+        {
+            "type": "message_start",
+            "message": {
+                "usage": {
+                    "input_tokens": 5,
+                    "output_tokens": 0,
+                    "cache_read_input_tokens": 2,
+                    "cache_creation_input_tokens": 1,
+                }
+            },
+        },
         {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "mock-ok"}},
         {"type": "message_delta", "usage": {"output_tokens": 2}},
+        {"type": "message_stop"},
     ]
 
 
@@ -283,9 +348,23 @@ class FakeUpstreamHandler(BaseHTTPRequestHandler):
         with self.state.lock:
             self.state.requests.append({"path": self.path, "text": text, "stream": stream})
         marker = next(
-            (item for item in (MARKER_FAIL_TWICE, MARKER_FAIL_TWICE_STREAM, MARKER_FAIL_AFTER_DELTA) if item in text),
+            (
+                item
+                for item in (
+                    MARKER_FAIL_TWICE,
+                    MARKER_FAIL_TWICE_STREAM,
+                    MARKER_FAIL_AFTER_DELTA,
+                    MARKER_FAIL_ALWAYS,
+                    MARKER_STREAM_EOF_AFTER_DELTA,
+                    MARKER_STREAM_EOF_BEFORE_DELTA,
+                )
+                if item in text
+            ),
             None,
         )
+        if marker == MARKER_FAIL_ALWAYS:
+            self._json(503, {"error": {"message": "mock upstream unavailable"}})
+            return
         if marker in (MARKER_FAIL_TWICE, MARKER_FAIL_TWICE_STREAM):
             if self.state.take_marker_hit(marker) < MOCK_UPSTREAM_FAILURES:
                 self._json(503, {"error": {"message": "mock upstream unavailable"}})
@@ -335,7 +414,8 @@ def free_port() -> int:
 
 class GatewayProcess:
     def __init__(self, binary: str, base_url: str, pro_rpm: int = 60, flash_rpm: int = 60,
-                 retry_base_delay: float = 0.5, api_key: str | None = None) -> None:
+                 retry_base_delay: float = 0.5, rate_window: float = 60.0,
+                 api_key: str | None = None) -> None:
         self.http_port = free_port()
         self.grpc_port = free_port()
         self.dir = Path(tempfile.mkdtemp(prefix="llm_gateway_verify_"))
@@ -344,6 +424,7 @@ class GatewayProcess:
             grpc_port=self.grpc_port,
             base_url=base_url,
             retry_base_delay=retry_base_delay,
+            rate_window=rate_window,
             pro_rpm=pro_rpm,
             flash_rpm=flash_rpm,
         )
@@ -455,6 +536,7 @@ class Verifier:
         self.check_prompt(client)
         self.check_observability(client)
         self.check_error_contract(client)
+        self.check_stream_preflight(client)
 
     def check_models(self, client: GatewayClient) -> None:
         for model in MODELS:
@@ -466,6 +548,8 @@ class Verifier:
                 and bool(data.get("content"))
                 and usage.get("input_tokens", 0) > 0
                 and usage.get("output_tokens", 0) > 0
+                and usage.get("usage_known") is True
+                and {"cached_tokens", "reasoning_tokens", "cache_creation_tokens"} <= set(usage)
                 and data.get("attempts") == 1
             )
             self.record(
@@ -491,6 +575,8 @@ class Verifier:
                 and isinstance(usage, dict)
                 and usage.get("input_tokens", 0) > 0
                 and usage.get("output_tokens", 0) > 0
+                and usage.get("usage_known") is True
+                and {"cached_tokens", "reasoning_tokens", "cache_creation_tokens"} <= set(usage)
                 and isinstance(ttft, int)
             )
             self.record(
@@ -595,21 +681,39 @@ class Verifier:
     def check_error_contract(self, client: GatewayClient) -> None:
         unknown = client.llm("gpt-4o", "hi")
         combo = client.llm(MODELS[0], "hi", stream=True, response_schema=SCHEMA)
-        stream_on_unary = client.llm(MODELS[0], "hi", stream=True)
         timeout = client.llm(MODELS[0], "hi", timeout_seconds=121)
         codes = {
             "unknown": (unknown.status, unknown.detail_code()),
-            "stream+schema": (combo.status, combo.detail_code()),
-            "stream=true on /v1/llm": (stream_on_unary.status, stream_on_unary.detail_code()),
+            "unified stream+schema": (combo.status, combo.detail_code()),
             "timeout_seconds=121": (timeout.status, timeout.detail_code()),
         }
         ok = (
             codes["unknown"] == (400, "unknown_model")
-            and codes["stream+schema"] == (400, "unsupported_combination")
-            and codes["stream=true on /v1/llm"] == (400, "invalid_request")
+            and codes["unified stream+schema"] == (400, "unsupported_combination")
             and codes["timeout_seconds=121"] == (400, "invalid_request")
         )
         self.record("错误契约 · 非流式校验", ok, json.dumps(codes, ensure_ascii=False))
+
+        # 统一入口 POST /v1/llm 的 stream=true 现在与 /v1/llm/stream 一样返回 SSE。
+        unified_stream = http_stream(
+            "127.0.0.1",
+            client.port,
+            "/v1/llm",
+            {"model": MODELS[0], "stream": True, "messages": [{"role": "user", "content": "只说：你好"}]},
+        )
+        unified_completed = find_frame(unified_stream.frames, "response.completed")
+        ok_unified = (
+            unified_stream.status == 200
+            and unified_stream.headers.get("content-type", "").startswith("text/event-stream")
+            and unified_completed is not None
+            and bool(stream_text(unified_stream.frames))
+        )
+        self.record(
+            "统一入口 /v1/llm · stream=true 分派 SSE",
+            ok_unified,
+            f"status={unified_stream.status} frames={len(unified_stream.frames)} "
+            f"content-type={unified_stream.headers.get('content-type')}",
+        )
 
         unknown_stream = client.stream(
             {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}
@@ -617,7 +721,6 @@ class Verifier:
         combo_stream = client.stream(
             {
                 "model": MODELS[0],
-                "stream": True,
                 "messages": [{"role": "user", "content": "hi"}],
                 "response_schema": SCHEMA,
             }
@@ -633,10 +736,50 @@ class Verifier:
             and json.loads(combo_stream.error_body or "{}").get("detail", {}).get("code") == "unsupported_combination"
         )
         self.record(
-            "错误契约 · 流式预检",
+            "错误契约 · 流式预检（别名入口）",
             ok_stream,
             f"unknown={unknown_stream.status}/{parsed_unknown.get('detail', {}).get('code')} "
             f"combo={combo_stream.status}",
+        )
+
+    def check_stream_preflight(self, client: GatewayClient) -> None:
+        # 模板/凭据等预检失败必须返回 HTTP 状态码 + JSON，而不是先回 200 SSE。
+        missing_prompt = {
+            "model": MODELS[0],
+            "messages": [{"role": "user", "content": "hi"}],
+            "prompt": {"name": "knowledge_decision", "version": "v2", "variables": {}},
+        }
+        alias = client.stream(missing_prompt)
+        alias_error = json.loads(alias.error_body or "{}")
+        ok_alias = (
+            alias.status == 400
+            and not alias.frames
+            and alias.headers.get("content-type", "").startswith("application/json")
+            and alias_error.get("detail", {}).get("code") == "missing_prompt_variable"
+        )
+        self.record(
+            "流式预检 · 缺模板变量返回 400 JSON",
+            ok_alias,
+            f"status={alias.status} code={alias_error.get('detail', {}).get('code')}",
+        )
+
+        unified = http_stream(
+            "127.0.0.1",
+            client.port,
+            "/v1/llm",
+            {**missing_prompt, "stream": True},
+        )
+        unified_error = json.loads(unified.error_body or "{}")
+        ok_unified = (
+            unified.status == 400
+            and not unified.frames
+            and unified.headers.get("content-type", "").startswith("application/json")
+            and unified_error.get("detail", {}).get("code") == "missing_prompt_variable"
+        )
+        self.record(
+            "流式预检 · 统一入口 stream=true 返回 400 JSON",
+            ok_unified,
+            f"status={unified.status} code={unified_error.get('detail', {}).get('code')}",
         )
 
     # ----- resilience phase (fake upstream) ------------------------------
@@ -648,8 +791,16 @@ class Verifier:
         try:
             base_url = f"http://127.0.0.1:{upstream.port}"
 
-            # Instance A: pro RPM=2 to observe the per-model rate limit.
-            gateway = GatewayProcess(binary, base_url, pro_rpm=2, flash_rpm=60, api_key="fake-key")
+            # Instance A: pro RPM=2 and a 1s sliding window to observe the
+            # per-model rate limit, Retry-After, and recovery after the window.
+            gateway = GatewayProcess(
+                binary,
+                base_url,
+                pro_rpm=2,
+                flash_rpm=60,
+                rate_window=RATE_WINDOW_SECONDS,
+                api_key="fake-key",
+            )
             try:
                 gateway.wait_ready()
                 client = GatewayClient(gateway.http_port)
@@ -673,6 +824,7 @@ class Verifier:
                 self.check_retry(client, upstream.state)
                 self.check_stream_retry_before_delta(client)
                 self.check_stream_failure_after_delta(client)
+                self.check_stream_requires_success_terminal(client)
                 self.check_stream_unknown_model(client)
             finally:
                 gateway.stop()
@@ -680,6 +832,7 @@ class Verifier:
             upstream.stop()
 
     def check_rate_limit(self, client: GatewayClient) -> None:
+        before_limited = client.metrics().get("by_error_code", {}).get("rate_limited", 0)
         statuses = []
         for _ in range(3):
             response = client.llm(MODELS[0], "hi")
@@ -691,31 +844,38 @@ class Verifier:
                 )
             )
         flash = client.llm(MODELS[1], "hi")
+        # 窗口（配置 rate_window=1s）过期后同一模型恢复，证明限流不是永久封禁。
+        time.sleep(RATE_WINDOW_SECONDS + 0.05)
+        recovered = client.llm(MODELS[0], "hi")
         metrics = client.metrics()
         retry_after = statuses[2][1]
         ok = (
             [item[0] for item in statuses] == [200, 200, 429]
-            and retry_after is not None
-            and retry_after.isdigit()
-            and 1 <= int(retry_after) <= 60
+            and retry_after == "1"
             and statuses[2][2] == "rate_limited"
             and flash.status == 200
-            and metrics.get("by_error_code", {}).get("rate_limited") == 1
+            and recovered.status == 200
+            and metrics.get("by_error_code", {}).get("rate_limited") == before_limited + 1
         )
         self.record(
-            "按模型独立限流 429 + Retry-After",
+            f"按模型独立限流 429 + Retry-After + 窗口({RATE_WINDOW_SECONDS:g}s)恢复",
             ok,
-            f"pro={statuses} flash={flash.status} by_error_code={metrics.get('by_error_code')}",
+            f"pro={statuses} flash={flash.status} recovered={recovered.status} "
+            f"by_error_code={metrics.get('by_error_code')}",
         )
 
     def check_stream_rate_limit(self, client: GatewayClient) -> None:
+        # 独立填满当前窗口（rpm=2），不依赖上一个检查留下的计数。
+        time.sleep(RATE_WINDOW_SECONDS + 0.05)
+        filled = [client.llm(MODELS[0], "hi").status for _ in range(2)]
         response = client.stream(
             {"model": MODELS[0], "messages": [{"role": "user", "content": "hi"}]}
         )
         error = json.loads(response.error_body or "{}")
         retry_after = response.headers.get("retry-after")
         ok = (
-            response.status == 429
+            filled == [200, 200]
+            and response.status == 429
             and not response.frames
             and retry_after is not None
             and retry_after.isdigit()
@@ -725,7 +885,8 @@ class Verifier:
         self.record(
             "流式预检 · 限流返回 429 JSON",
             ok,
-            f"status={response.status} code={error.get('detail', {}).get('code')} retry_after={retry_after}",
+            f"filled={filled} status={response.status} code={error.get('detail', {}).get('code')} "
+            f"retry_after={retry_after}",
         )
 
     def check_retry(self, client: GatewayClient, upstream: FakeUpstreamState) -> None:
@@ -734,17 +895,38 @@ class Verifier:
         elapsed = time.monotonic() - started
         data = response.json if isinstance(response.json, dict) else {}
         upstream_calls = upstream.count_marker(MARKER_FAIL_TWICE)
+        # 两次退避上限分别为 base*1 与 base*2，抖动限制在 [cap/2, cap]：
+        # 最短 base*0.5*(1+2)，最长 base*(1+2)。
         ok = (
             response.status == 200
             and data.get("attempts") == 3
-            and elapsed >= RETRY_BASE_DELAY_SECONDS * 1.5
+            and elapsed >= RETRY_BASE_DELAY_SECONDS * 0.5 * 3 * 0.9
+            and elapsed <= RETRY_BASE_DELAY_SECONDS * 3 + 0.5
             and upstream_calls == 3
         )
         self.record(
-            "指数退避重试 ≤3 次",
+            "指数退避重试 ≤3 次且等待不超上限",
             ok,
             f"status={response.status} attempts={data.get('attempts')} "
             f"upstream_calls={upstream_calls} elapsed={elapsed:.2f}s",
+        )
+
+        # 持续失败：失败 trace 保留真实 attempts=3 与 usage_known=false。
+        failed = client.llm(MODELS[0], f"hi {MARKER_FAIL_ALWAYS}")
+        last_trace = (client.traces() or [{}])[-1]
+        ok_failed = (
+            failed.status == 502
+            and failed.detail_code() == "upstream_server_error"
+            and last_trace.get("status") == "failed"
+            and last_trace.get("error_code") == "upstream_server_error"
+            and last_trace.get("attempts") == 3
+            and last_trace.get("usage_known") is False
+        )
+        self.record(
+            "持续失败 trace 保留 attempts=3 与 usage_known=false",
+            ok_failed,
+            f"status={failed.status} attempts={last_trace.get('attempts')} "
+            f"usage_known={last_trace.get('usage_known')}",
         )
 
     def check_stream_retry_before_delta(self, client: GatewayClient) -> None:
@@ -798,6 +980,84 @@ class Verifier:
             "流式首块后失败走 response.failed",
             ok,
             f"frames={response.frames} trace_attempts={last_trace.get('attempts')}",
+        )
+
+    def check_stream_requires_success_terminal(self, client: GatewayClient) -> None:
+        # 1) 首块后缺少成功终态：不再静默成功，走 response.failed
+        #    upstream_stream_incomplete；OpenAI 协议未收到 usage → usage_known=false。
+        pro = client.stream(
+            {"model": MODELS[0], "messages": [{"role": "user", "content": f"hi {MARKER_STREAM_EOF_AFTER_DELTA}"}]}
+        )
+        pro_last = pro.frames[-1] if pro.frames else {}
+        pro_trace = (client.traces() or [{}])[-1]
+        ok_pro = (
+            pro.status == 200
+            and len(pro.frames) >= 2
+            and pro.frames[0].get("type") == "content.delta"
+            and pro_last.get("type") == "response.failed"
+            and pro_last.get("code") == "upstream_stream_incomplete"
+            and find_frame(pro.frames, "response.completed") is None
+            and pro_trace.get("status") == "failed"
+            and pro_trace.get("error_code") == "upstream_stream_incomplete"
+            and pro_trace.get("attempts") == 1
+            and pro_trace.get("usage_known") is False
+        )
+        self.record(
+            "流式缺成功终态（response.incomplete）→ 流内失败且 usage_known=false",
+            ok_pro,
+            f"status={pro.status} last={pro_last.get('code')} trace={pro_trace.get('attempts')}/"
+            f"{pro_trace.get('usage_known')}",
+        )
+
+        # 2) Anthropic 协议：message_start 已报告用量但缺少 message_stop 就 EOF，
+        #    失败 trace 保留已收 input/cache 用量且 usage_known=true。
+        flash = client.stream(
+            {"model": MODELS[1], "messages": [{"role": "user", "content": f"hi {MARKER_STREAM_EOF_AFTER_DELTA}"}]}
+        )
+        flash_last = flash.frames[-1] if flash.frames else {}
+        flash_trace = (client.traces() or [{}])[-1]
+        ok_flash = (
+            flash.status == 200
+            and len(flash.frames) >= 2
+            and flash.frames[0].get("type") == "content.delta"
+            and flash_last.get("type") == "response.failed"
+            and flash_last.get("code") == "upstream_stream_incomplete"
+            and find_frame(flash.frames, "response.completed") is None
+            and flash_trace.get("status") == "failed"
+            and flash_trace.get("error_code") == "upstream_stream_incomplete"
+            and flash_trace.get("attempts") == 1
+            and flash_trace.get("usage_known") is True
+            and flash_trace.get("input_tokens") == 5
+            and flash_trace.get("cached_tokens") == 2
+        )
+        self.record(
+            "流式缺 message_stop → 流内失败且保留已收用量",
+            ok_flash,
+            f"status={flash.status} last={flash_last.get('code')} input={flash_trace.get('input_tokens')} "
+            f"cached={flash_trace.get('cached_tokens')} usage_known={flash_trace.get('usage_known')}",
+        )
+
+        # 3) 首块前 EOF 缺终态：可重试（3 次尝试）后以 HTTP 502 JSON 返回
+        #    upstream_stream_incomplete，trace 记录真实 attempts。
+        before = client.stream(
+            {"model": MODELS[0], "messages": [{"role": "user", "content": f"hi {MARKER_STREAM_EOF_BEFORE_DELTA}"}]}
+        )
+        before_error = json.loads(before.error_body or "{}")
+        before_trace = (client.traces() or [{}])[-1]
+        ok_before = (
+            before.status == 502
+            and not before.frames
+            and before.headers.get("content-type", "").startswith("application/json")
+            and before_error.get("detail", {}).get("code") == "upstream_stream_incomplete"
+            and before_trace.get("status") == "failed"
+            and before_trace.get("error_code") == "upstream_stream_incomplete"
+            and before_trace.get("attempts") == 3
+        )
+        self.record(
+            "流式首块前缺终态 → 重试 3 次后 502 JSON",
+            ok_before,
+            f"status={before.status} code={before_error.get('detail', {}).get('code')} "
+            f"attempts={before_trace.get('attempts')}",
         )
 
     def check_stream_unknown_model(self, client: GatewayClient) -> None:

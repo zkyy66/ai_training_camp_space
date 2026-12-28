@@ -80,10 +80,7 @@ func (s *GatewayService) StreamEvents(ctx context.Context, req *v1.LLMRequest, e
 		}
 		switch event.Type {
 		case biz.StreamEventCompleted:
-			out.Usage = &v1.Usage{
-				InputTokens:  event.Usage.InputTokens,
-				OutputTokens: event.Usage.OutputTokens,
-			}
+			out.Usage = encodeUsage(event.Usage)
 			if event.FirstTokenLatencyMs != nil {
 				ttft := *event.FirstTokenLatencyMs
 				out.FirstTokenLatencyMs = &ttft
@@ -121,20 +118,24 @@ func (s *GatewayService) ListTraces(_ context.Context, _ *v1.ListTracesRequest) 
 	items := make([]*v1.CallTrace, 0, len(traces))
 	for _, trace := range traces {
 		item := &v1.CallTrace{
-			RequestId:      trace.RequestID,
-			Timestamp:      timestamppb.New(trace.Timestamp),
-			RequestedModel: trace.RequestedModel,
-			ActualModel:    trace.ActualModel,
-			PromptName:     trace.PromptName,
-			PromptVersion:  trace.PromptVersion,
-			InputTokens:    trace.InputTokens,
-			OutputTokens:   trace.OutputTokens,
-			CostUsd:        trace.CostUSD,
-			LatencyMs:      trace.LatencyMs,
-			Protocol:       trace.Protocol,
-			Attempts:       int32(trace.Attempts),
-			Status:         trace.Status,
-			ErrorCode:      trace.ErrorCode,
+			RequestId:           trace.RequestID,
+			Timestamp:           timestamppb.New(trace.Timestamp),
+			RequestedModel:      trace.RequestedModel,
+			ActualModel:         trace.ActualModel,
+			PromptName:          trace.PromptName,
+			PromptVersion:       trace.PromptVersion,
+			InputTokens:         trace.InputTokens,
+			OutputTokens:        trace.OutputTokens,
+			CachedTokens:        trace.CachedTokens,
+			ReasoningTokens:     trace.ReasoningTokens,
+			CacheCreationTokens: trace.CacheCreationTokens,
+			UsageKnown:          trace.UsageKnown,
+			CostUsd:             trace.CostUSD,
+			LatencyMs:           trace.LatencyMs,
+			Protocol:            trace.Protocol,
+			Attempts:            int32(trace.Attempts),
+			Status:              trace.Status,
+			ErrorCode:           trace.ErrorCode,
 		}
 		if trace.FirstTokenLatencyMs != nil {
 			ttft := *trace.FirstTokenLatencyMs
@@ -159,7 +160,10 @@ func (s *GatewayService) GetMetrics(_ context.Context, _ *v1.GetMetricsRequest) 
 
 // decodeLLMRequest validates the wire DTO and converts it to the biz DO.
 // Validation order mirrors the Python Pydantic model: structure and ranges
-// first, then the cross-field rules (alias conflict, stream + schema).
+// first, then the cross-field rules (alias conflict). The stream + schema
+// combination is a stream preflight check in biz.LLMUsecase.Stream so that all
+// streaming entry points (POST /v1/llm with stream=true and the
+// /v1/llm/stream alias) share one preflight path before any frame is written.
 func decodeLLMRequest(req *v1.LLMRequest) (*biz.LLMRequest, error) {
 	if req == nil {
 		return nil, biz.InvalidRequest("请求不能为空")
@@ -201,9 +205,6 @@ func decodeLLMRequest(req *v1.LLMRequest) (*biz.LLMRequest, error) {
 	schema, err := unwrapResponseSchema(req)
 	if err != nil {
 		return nil, err
-	}
-	if req.GetStream() && schema != nil {
-		return nil, biz.UnsupportedCombination("流式输出不支持 response_schema")
 	}
 
 	var prompt *biz.PromptSelection
@@ -263,15 +264,25 @@ func protoStructToMap(value *structpb.Struct) map[string]any {
 	return value.AsMap()
 }
 
+// encodeUsage maps the biz usage onto the wire DTO, including the split token
+// dimensions and usage_known (false when the upstream reported no usage).
+func encodeUsage(usage biz.Usage) *v1.Usage {
+	return &v1.Usage{
+		InputTokens:         usage.InputTokens,
+		OutputTokens:        usage.OutputTokens,
+		CachedTokens:        usage.CachedTokens,
+		ReasoningTokens:     usage.ReasoningTokens,
+		CacheCreationTokens: usage.CacheCreationTokens,
+		UsageKnown:          usage.Known(),
+	}
+}
+
 func encodeLLMResponse(resp *biz.LLMResponse) *v1.LLMResponse {
 	out := &v1.LLMResponse{
 		RequestId: resp.RequestID,
 		Model:     resp.Model,
 		Content:   resp.Content,
-		Usage: &v1.Usage{
-			InputTokens:  resp.Usage.InputTokens,
-			OutputTokens: resp.Usage.OutputTokens,
-		},
+		Usage:     encodeUsage(resp.Usage),
 		LatencyMs: resp.LatencyMs,
 		Attempts:  int32(resp.Attempts),
 	}
@@ -293,14 +304,18 @@ func encodeMetricsBuckets(buckets map[string]biz.MetricsBucket) map[string]*v1.M
 
 func encodeMetricsBucket(bucket biz.MetricsBucket) *v1.MetricsBucket {
 	out := &v1.MetricsBucket{
-		Calls:        bucket.Calls,
-		Success:      bucket.Success,
-		Failed:       bucket.Failed,
-		InputTokens:  bucket.InputTokens,
-		OutputTokens: bucket.OutputTokens,
-		TotalTokens:  bucket.TotalTokens,
-		CostUsd:      bucket.CostUSD,
-		Errors:       bucket.Errors,
+		Calls:               bucket.Calls,
+		Success:             bucket.Success,
+		Failed:              bucket.Failed,
+		InputTokens:         bucket.InputTokens,
+		OutputTokens:        bucket.OutputTokens,
+		TotalTokens:         bucket.TotalTokens,
+		CostUsd:             bucket.CostUSD,
+		Errors:              bucket.Errors,
+		CachedTokens:        bucket.CachedTokens,
+		ReasoningTokens:     bucket.ReasoningTokens,
+		CacheCreationTokens: bucket.CacheCreationTokens,
+		UnknownUsageCalls:   bucket.UnknownUsageCalls,
 	}
 	if bucket.AvgLatencyMs != nil {
 		avg := *bucket.AvgLatencyMs

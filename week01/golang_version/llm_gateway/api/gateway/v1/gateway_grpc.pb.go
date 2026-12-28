@@ -32,15 +32,18 @@ const (
 //
 // GatewayService exposes the LLM gateway contract.
 //
-// HTTP routes are generated for the unary RPCs. `/v1/llm/stream` is served by
-// a native SSE handler registered in internal/server (Kratos' generated SSE
-// framing is not the `data: {...}` frame the contract requires); StreamLLM is
-// kept here for the gRPC transport.
+// HTTP routes are generated for the unary list RPCs. Both `POST /v1/llm` and
+// `POST /v1/llm/stream` are served by native handlers registered in
+// internal/server: `/v1/llm` dispatches on the `stream` field (JSON for false,
+// SSE for true) and `/v1/llm/stream` is a compatibility alias that always
+// streams. StreamLLM is kept here for the gRPC transport.
 type GatewayServiceClient interface {
-	// CreateLLMResponse performs a non-streaming LLM call.
+	// CreateLLMResponse performs a non-streaming LLM call. It stays a gRPC
+	// unary RPC; HTTP POST /v1/llm is handled natively so stream=true can be
+	// dispatched to SSE on the same path. This RPC rejects stream=true.
 	CreateLLMResponse(ctx context.Context, in *LLMRequest, opts ...grpc.CallOption) (*LLMResponse, error)
 	// StreamLLM performs a streaming LLM call over gRPC. HTTP callers use
-	// POST /v1/llm/stream instead.
+	// POST /v1/llm (stream=true) or POST /v1/llm/stream.
 	StreamLLM(ctx context.Context, in *LLMRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[LLMEvent], error)
 	// ListPrompts lists prompt templates from the external template library.
 	ListPrompts(ctx context.Context, in *ListPromptsRequest, opts ...grpc.CallOption) (*PromptTemplateViewSet, error)
@@ -124,15 +127,18 @@ func (c *gatewayServiceClient) GetMetrics(ctx context.Context, in *GetMetricsReq
 //
 // GatewayService exposes the LLM gateway contract.
 //
-// HTTP routes are generated for the unary RPCs. `/v1/llm/stream` is served by
-// a native SSE handler registered in internal/server (Kratos' generated SSE
-// framing is not the `data: {...}` frame the contract requires); StreamLLM is
-// kept here for the gRPC transport.
+// HTTP routes are generated for the unary list RPCs. Both `POST /v1/llm` and
+// `POST /v1/llm/stream` are served by native handlers registered in
+// internal/server: `/v1/llm` dispatches on the `stream` field (JSON for false,
+// SSE for true) and `/v1/llm/stream` is a compatibility alias that always
+// streams. StreamLLM is kept here for the gRPC transport.
 type GatewayServiceServer interface {
-	// CreateLLMResponse performs a non-streaming LLM call.
+	// CreateLLMResponse performs a non-streaming LLM call. It stays a gRPC
+	// unary RPC; HTTP POST /v1/llm is handled natively so stream=true can be
+	// dispatched to SSE on the same path. This RPC rejects stream=true.
 	CreateLLMResponse(context.Context, *LLMRequest) (*LLMResponse, error)
 	// StreamLLM performs a streaming LLM call over gRPC. HTTP callers use
-	// POST /v1/llm/stream instead.
+	// POST /v1/llm (stream=true) or POST /v1/llm/stream.
 	StreamLLM(*LLMRequest, grpc.ServerStreamingServer[LLMEvent]) error
 	// ListPrompts lists prompt templates from the external template library.
 	ListPrompts(context.Context, *ListPromptsRequest) (*PromptTemplateViewSet, error)

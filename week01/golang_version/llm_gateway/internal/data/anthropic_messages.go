@@ -20,8 +20,10 @@ const anthropicDefaultMaxTokens = 4096
 //   - structured output: `output_format = {"type":"json_schema","schema":...}`
 //     plus a system-level schema constraint
 //   - stream: `message_start` / `content_block_delta` (text_delta) /
-//     `message_delta` / `error`
-//   - usage: input_tokens from message_start, output_tokens from message_delta
+//     `message_delta` / `message_stop` / `error`; `message_stop` is the only
+//     success terminal
+//   - usage: input_tokens and cache_* from message_start, output_tokens from
+//     message_delta
 //
 // Both DeepSeek models emit thinking blocks by default, so only content blocks
 // of type "text" are extracted.
@@ -79,8 +81,10 @@ type anthropicPayload struct {
 }
 
 type anthropicUsage struct {
-	InputTokens  int64 `json:"input_tokens"`
-	OutputTokens int64 `json:"output_tokens"`
+	InputTokens              *int64 `json:"input_tokens"`
+	OutputTokens             *int64 `json:"output_tokens"`
+	CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
 }
 
 type anthropicContent struct {
@@ -150,10 +154,17 @@ func (a *AnthropicMessagesAdapter) payload(
 }
 
 func usageFromAnthropic(raw *anthropicUsage) biz.Usage {
-	if raw == nil {
-		return biz.Usage{}
+	if raw == nil || raw.InputTokens == nil || raw.OutputTokens == nil {
+		return biz.UnknownUsage()
 	}
-	return biz.Usage{InputTokens: raw.InputTokens, OutputTokens: raw.OutputTokens}
+	usage := biz.Usage{InputTokens: *raw.InputTokens, OutputTokens: *raw.OutputTokens}
+	if raw.CacheReadInputTokens != nil {
+		usage.CachedTokens = *raw.CacheReadInputTokens
+	}
+	if raw.CacheCreationInputTokens != nil {
+		usage.CacheCreationTokens = *raw.CacheCreationInputTokens
+	}
+	return usage
 }
 
 // Complete implements biz.LLMProvider.
@@ -203,7 +214,45 @@ func (a *AnthropicMessagesAdapter) Stream(
 		return nil, err
 	}
 	timer := newFirstTokenTimer()
-	var usage biz.Usage
+	sawUsage := false
+	sawTerminal := false
+	var inputTokens, outputTokens, cachedTokens, cacheCreationTokens int64
+	applyUsage := func(raw *anthropicUsage) {
+		if raw == nil {
+			return
+		}
+		reported := false
+		if raw.InputTokens != nil {
+			inputTokens = *raw.InputTokens
+			reported = true
+		}
+		if raw.OutputTokens != nil {
+			outputTokens = *raw.OutputTokens
+			reported = true
+		}
+		if raw.CacheReadInputTokens != nil {
+			cachedTokens = *raw.CacheReadInputTokens
+			reported = true
+		}
+		if raw.CacheCreationInputTokens != nil {
+			cacheCreationTokens = *raw.CacheCreationInputTokens
+			reported = true
+		}
+		if reported {
+			sawUsage = true
+		}
+	}
+	currentUsage := func() biz.Usage {
+		if !sawUsage {
+			return biz.UnknownUsage()
+		}
+		return biz.Usage{
+			InputTokens:         inputTokens,
+			OutputTokens:        outputTokens,
+			CachedTokens:        cachedTokens,
+			CacheCreationTokens: cacheCreationTokens,
+		}
+	}
 	err = streamSSE(
 		ctx,
 		a.client,
@@ -218,9 +267,7 @@ func (a *AnthropicMessagesAdapter) Stream(
 			}
 			switch event.Type {
 			case "message_start":
-				if event.Message.Usage != nil {
-					usage.InputTokens = event.Message.Usage.InputTokens
-				}
+				applyUsage(event.Message.Usage)
 			case "content_block_delta":
 				if event.Delta.Type != "text_delta" || event.Delta.Text == "" {
 					return nil
@@ -230,12 +277,9 @@ func (a *AnthropicMessagesAdapter) Stream(
 					return onDelta(event.Delta.Text)
 				}
 			case "message_delta":
-				if event.Usage != nil {
-					usage.OutputTokens = event.Usage.OutputTokens
-					if event.Usage.InputTokens > 0 {
-						usage.InputTokens = event.Usage.InputTokens
-					}
-				}
+				applyUsage(event.Usage)
+			case "message_stop":
+				sawTerminal = true
 			case "error":
 				message := "上游流式响应失败"
 				if event.Error != nil && event.Error.Message != "" {
@@ -247,7 +291,12 @@ func (a *AnthropicMessagesAdapter) Stream(
 		},
 	)
 	if err != nil {
-		return nil, err
+		return &biz.StreamResult{Usage: currentUsage(), FirstTokenLatencyMs: timer.firstMs}, err
 	}
-	return &biz.StreamResult{Usage: usage, FirstTokenLatencyMs: timer.firstMs}, nil
+	if !sawTerminal {
+		// EOF without message_stop (disconnect / truncated stream).
+		return &biz.StreamResult{Usage: currentUsage(), FirstTokenLatencyMs: timer.firstMs},
+			biz.UpstreamStreamIncomplete("上游流在成功终态 message_stop 之前结束")
+	}
+	return &biz.StreamResult{Usage: currentUsage(), FirstTokenLatencyMs: timer.firstMs}, nil
 }

@@ -78,4 +78,6 @@ message LLM {
   string prompts_file = 6;
   // Default upstream timeout when a request omits timeout_seconds.
   google.protobuf.Duration default_timeout = 7;
+  // Sliding window length for the per-model RPM limit. Defaults to 60s.
+  google.protobuf.Duration rate_window = 8;
 }

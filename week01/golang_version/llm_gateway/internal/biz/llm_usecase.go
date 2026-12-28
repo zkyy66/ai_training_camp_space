@@ -127,7 +127,7 @@ func NewLLMUsecase(cfg *conf.LLM, factory ProviderFactory, logger *slog.Logger) 
 		models:  models,
 		factory: factory,
 		prompts: prompts,
-		limiter: NewModelRateLimiter(),
+		limiter: NewModelRateLimiter(durationOr(cfg.GetRateWindow(), defaultRateLimitWindow)),
 		traces:  NewTraceStore(),
 		retry: RetryPolicy{
 			MaxAttempts: int(cfg.GetMaxAttempts()),
@@ -180,7 +180,7 @@ func (uc *LLMUsecase) Complete(ctx context.Context, req *LLMRequest) (*LLMRespon
 
 	modelCfg, ok := uc.models[req.Model]
 	if !ok {
-		return nil, uc.failTrace(requestID, req, "", "", started, 0, UnknownModel(req.Model))
+		return nil, uc.failTrace(requestID, req, "", "", started, 0, UnknownUsage(), UnknownModel(req.Model))
 	}
 	protocol := string(modelCfg.Protocol)
 
@@ -191,21 +191,21 @@ func (uc *LLMUsecase) Complete(ctx context.Context, req *LLMRequest) (*LLMRespon
 		compiled, err := compileResponseSchema(req.ResponseSchema)
 		if err != nil {
 			return nil, uc.failTrace(requestID, req, modelCfg.Name, protocol, started, 0,
-				InvalidRequest("response_schema 不合法: "+err.Error()))
+				UnknownUsage(), InvalidRequest("response_schema 不合法: "+err.Error()))
 		}
 		validator = compiled
 	}
 
 	if err := uc.limiter.Acquire(req.Model, modelCfg.RPM); err != nil {
-		return nil, uc.failTrace(requestID, req, modelCfg.Name, protocol, started, 0, err)
+		return nil, uc.failTrace(requestID, req, modelCfg.Name, protocol, started, 0, UnknownUsage(), err)
 	}
 	messages, err := uc.buildMessages(req)
 	if err != nil {
-		return nil, uc.failTrace(requestID, req, modelCfg.Name, protocol, started, 0, asGatewayError(err))
+		return nil, uc.failTrace(requestID, req, modelCfg.Name, protocol, started, 0, UnknownUsage(), asGatewayError(err))
 	}
 	provider, err := uc.factory.ForProtocol(modelCfg.Protocol)
 	if err != nil {
-		return nil, uc.failTrace(requestID, req, modelCfg.Name, protocol, started, 0, asGatewayError(err))
+		return nil, uc.failTrace(requestID, req, modelCfg.Name, protocol, started, 0, UnknownUsage(), asGatewayError(err))
 	}
 
 	timeout := uc.requestTimeout(req)
@@ -224,7 +224,7 @@ func (uc *LLMUsecase) Complete(ctx context.Context, req *LLMRequest) (*LLMRespon
 		return nil
 	})
 	if err != nil {
-		return nil, uc.failTrace(requestID, req, modelCfg.Name, protocol, started, attempts, asGatewayError(err))
+		return nil, uc.failTrace(requestID, req, modelCfg.Name, protocol, started, attempts, UnknownUsage(), asGatewayError(err))
 	}
 	if completion == nil {
 		completion = &Completion{}
@@ -234,7 +234,9 @@ func (uc *LLMUsecase) Complete(ctx context.Context, req *LLMRequest) (*LLMRespon
 	if validator != nil {
 		parsed, err = parseAndValidateStructured(completion.Content, validator)
 		if err != nil {
-			return nil, uc.failTrace(requestID, req, modelCfg.Name, protocol, started, attempts, asGatewayError(err))
+			// The upstream call succeeded, so the failure trace keeps the usage
+			// actually consumed and the real attempt count.
+			return nil, uc.failTrace(requestID, req, modelCfg.Name, protocol, started, attempts, completion.Usage, asGatewayError(err))
 		}
 	}
 
@@ -262,28 +264,38 @@ func (uc *LLMUsecase) Stream(ctx context.Context, req *LLMRequest, emit func(Str
 	started := uc.now()
 	requestID := uc.newRequestID()
 
+	// Stream preflight: everything that can fail before downstream is committed
+	// (schema combination, model lookup, rate limit, prompt rendering, adapter
+	// lookup) returns a *GatewayError so the transport can still answer with a
+	// regular HTTP error instead of a 200 SSE stream.
+	if req.ResponseSchema != nil {
+		return uc.failTrace(requestID, req, "", "", started, 0, UnknownUsage(),
+			UnsupportedCombination("流式输出不支持 response_schema"))
+	}
+
 	modelCfg, ok := uc.models[req.Model]
 	if !ok {
-		return uc.failTrace(requestID, req, "", "", started, 0, UnknownModel(req.Model))
+		return uc.failTrace(requestID, req, "", "", started, 0, UnknownUsage(), UnknownModel(req.Model))
 	}
 	protocol := string(modelCfg.Protocol)
 
 	if err := uc.limiter.Acquire(req.Model, modelCfg.RPM); err != nil {
-		return uc.failTrace(requestID, req, modelCfg.Name, protocol, started, 0, err)
+		return uc.failTrace(requestID, req, modelCfg.Name, protocol, started, 0, UnknownUsage(), err)
 	}
 	messages, err := uc.buildMessages(req)
 	if err != nil {
-		return uc.failTrace(requestID, req, modelCfg.Name, protocol, started, 0, asGatewayError(err))
+		return uc.failTrace(requestID, req, modelCfg.Name, protocol, started, 0, UnknownUsage(), asGatewayError(err))
 	}
 	provider, err := uc.factory.ForProtocol(modelCfg.Protocol)
 	if err != nil {
-		return uc.failTrace(requestID, req, modelCfg.Name, protocol, started, 0, asGatewayError(err))
+		return uc.failTrace(requestID, req, modelCfg.Name, protocol, started, 0, UnknownUsage(), asGatewayError(err))
 	}
 
 	policy := uc.retry.normalized()
 	timeout := uc.requestTimeout(req)
 	attempts := 0
 	emitted := false
+	lastUsage := UnknownUsage()
 	var (
 		lastErr error
 		emitErr error
@@ -304,11 +316,15 @@ func (uc *LLMUsecase) Stream(ctx context.Context, req *LLMRequest, emit func(Str
 		})
 		if emitErr != nil {
 			// The consumer went away; there is nobody left to report to.
-			uc.recordTrace(requestID, req, modelCfg.Name, protocol, Usage{}, uc.now().Sub(started), attempts, TraceStatusFailed, "", nil)
+			usage := lastUsage
+			if result != nil {
+				usage = result.Usage
+			}
+			uc.recordTrace(requestID, req, modelCfg.Name, protocol, usage, uc.now().Sub(started), attempts, TraceStatusFailed, "", nil)
 			return emitErr
 		}
 		if streamErr == nil {
-			var usage Usage
+			usage := UnknownUsage()
 			var ttft *int64
 			if result != nil {
 				usage = result.Usage
@@ -322,6 +338,11 @@ func (uc *LLMUsecase) Stream(ctx context.Context, req *LLMRequest, emit func(Str
 				FirstTokenLatencyMs: ttft,
 			})
 		}
+		// Adapters may report the usage observed before the failure (for
+		// example Anthropic message_start input tokens); keep the latest.
+		if result != nil {
+			lastUsage = result.Usage
+		}
 		lastErr = streamErr
 		if emitted || !IsRetryable(streamErr) || attempts >= policy.MaxAttempts {
 			break
@@ -332,7 +353,7 @@ func (uc *LLMUsecase) Stream(ctx context.Context, req *LLMRequest, emit func(Str
 	}
 
 	gatewayErr := asGatewayError(lastErr)
-	uc.recordTrace(requestID, req, modelCfg.Name, protocol, Usage{}, uc.now().Sub(started), attempts, TraceStatusFailed, gatewayErr.Code, nil)
+	uc.recordTrace(requestID, req, modelCfg.Name, protocol, lastUsage, uc.now().Sub(started), attempts, TraceStatusFailed, gatewayErr.Code, nil)
 	if emitted {
 		// Headers and text are already on the wire: surface the failure in-band.
 		return emit(StreamEvent{
@@ -378,9 +399,10 @@ func (uc *LLMUsecase) failTrace(
 	actualModel, protocol string,
 	started time.Time,
 	attempts int,
+	usage Usage,
 	err *GatewayError,
 ) *GatewayError {
-	uc.recordTrace(requestID, req, actualModel, protocol, Usage{}, uc.now().Sub(started), attempts, TraceStatusFailed, err.Code, nil)
+	uc.recordTrace(requestID, req, actualModel, protocol, usage, uc.now().Sub(started), attempts, TraceStatusFailed, err.Code, nil)
 	return err
 }
 
@@ -401,6 +423,10 @@ func (uc *LLMUsecase) recordTrace(
 		ActualModel:         actualModel,
 		InputTokens:         usage.InputTokens,
 		OutputTokens:        usage.OutputTokens,
+		CachedTokens:        usage.CachedTokens,
+		ReasoningTokens:     usage.ReasoningTokens,
+		CacheCreationTokens: usage.CacheCreationTokens,
+		UsageKnown:          usage.Known(),
 		CostUSD:             uc.calculateCost(actualModel, usage),
 		LatencyMs:           latency.Milliseconds(),
 		FirstTokenLatencyMs: ttft,

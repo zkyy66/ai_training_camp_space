@@ -2,8 +2,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from model.schemas import CallTrace,GatewayError,LLMRequest,LLMResponse,PromptTemplateView
-from model.config import validate_model
-from service.gateway_service import call_with_fallback,stream_with_fallback
+from service.gateway_service import call_with_fallback,prepare_stream
 from service.metrics import get_metrics
 from service.prompt_service import list_prompt_templates
 from service.trace_service import CALL_TRACES
@@ -30,21 +29,29 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
     )
 
 
+async def _open_stream(request: LLMRequest) -> StreamingResponse:
+    # 预检在构造 StreamingResponse 之前完成，失败走统一错误信封而不是 SSE failed 帧。
+    session = await prepare_stream(request)
+    return StreamingResponse(
+        session.events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.post("/v1/llm", response_model=LLMResponse)
-async def create_llm_response(request: LLMRequest) -> LLMResponse:
-    # FastAPI 在入口校验请求、在 response_model 校验统一响应出口。
+async def create_llm_response(request: LLMRequest):
+    # 统一入口：stream=true 时按 SSE 返回，否则走非流式 JSON。
+    # FastAPI 对直接返回的 Response 实例跳过 response_model 校验。
     if request.stream:
-        raise GatewayError("invalid_request", "流式请求请使用 /v1/llm/stream", 400)
+        return await _open_stream(request)
     return await call_with_fallback(request)
 
 
 @app.post("/v1/llm/stream")
 async def create_stream(request: LLMRequest) -> StreamingResponse:
-    # 提供独立流式入口，明确禁止与 Structured Output 混用。
-    if request.response_schema is not None:
-        raise GatewayError("unsupported_combination", "流式输出不支持 response_schema", 400)
-    validate_model(request.model, None)
-    return StreamingResponse(stream_with_fallback(request), media_type="text/event-stream")
+    # 兼容别名：与 /v1/llm 的 stream=true 分支共用预检与事件流（含 stream+schema 校验）。
+    return await _open_stream(request)
 
 
 @app.get("/v1/prompts", response_model=list[PromptTemplateView])

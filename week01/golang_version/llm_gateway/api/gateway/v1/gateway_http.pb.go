@@ -17,14 +17,11 @@ var _ = new(context.Context)
 
 const _ = http.SupportPackageIsVersion3
 
-const OperationGatewayServiceCreateLLMResponse = "/gateway.v1.GatewayService/CreateLLMResponse"
 const OperationGatewayServiceGetMetrics = "/gateway.v1.GatewayService/GetMetrics"
 const OperationGatewayServiceListPrompts = "/gateway.v1.GatewayService/ListPrompts"
 const OperationGatewayServiceListTraces = "/gateway.v1.GatewayService/ListTraces"
 
 type GatewayServiceHTTPServer interface {
-	// CreateLLMResponse CreateLLMResponse performs a non-streaming LLM call.
-	CreateLLMResponse(context.Context, *LLMRequest) (*LLMResponse, error)
 	// GetMetrics GetMetrics returns token, latency, and error statistics grouped by model,
 	// protocol, prompt template, and error code.
 	GetMetrics(context.Context, *GetMetricsRequest) (*MetricsSummary, error)
@@ -36,29 +33,9 @@ type GatewayServiceHTTPServer interface {
 
 func RegisterGatewayServiceHTTPServer(s *http.Server, srv GatewayServiceHTTPServer) {
 	r := s.Route("/")
-	r.Handle("POST", "/v1/llm", _GatewayService_CreateLLMResponse0_HTTP_Handler(srv))
 	r.Handle("GET", "/v1/prompts", _GatewayService_ListPrompts0_HTTP_Handler(srv))
 	r.Handle("GET", "/v1/traces", _GatewayService_ListTraces0_HTTP_Handler(srv))
 	r.Handle("GET", "/v1/metrics", _GatewayService_GetMetrics0_HTTP_Handler(srv))
-}
-
-func _GatewayService_CreateLLMResponse0_HTTP_Handler(srv GatewayServiceHTTPServer) func(ctx http.Context) error {
-	return func(ctx http.Context) error {
-		var in LLMRequest
-		if err := ctx.Bind(&in); err != nil {
-			return err
-		}
-		http.SetOperation(ctx, OperationGatewayServiceCreateLLMResponse)
-		h := ctx.Middleware(func(ctx context.Context, req interface{}) (interface{}, error) {
-			return srv.CreateLLMResponse(ctx, req.(*LLMRequest))
-		})
-		out, err := h(ctx, &in)
-		if err != nil {
-			return err
-		}
-		reply := out.(*LLMResponse)
-		return ctx.Result(200, reply)
-	}
 }
 
 func _GatewayService_ListPrompts0_HTTP_Handler(srv GatewayServiceHTTPServer) func(ctx http.Context) error {
@@ -119,8 +96,6 @@ func _GatewayService_GetMetrics0_HTTP_Handler(srv GatewayServiceHTTPServer) func
 }
 
 type GatewayServiceHTTPClient interface {
-	// CreateLLMResponse CreateLLMResponse performs a non-streaming LLM call.
-	CreateLLMResponse(ctx context.Context, req *LLMRequest, opts ...http.CallOption) (rsp *LLMResponse, err error)
 	// GetMetrics GetMetrics returns token, latency, and error statistics grouped by model,
 	// protocol, prompt template, and error code.
 	GetMetrics(ctx context.Context, req *GetMetricsRequest, opts ...http.CallOption) (rsp *MetricsSummary, err error)
@@ -136,24 +111,6 @@ type GatewayServiceHTTPClientImpl struct {
 
 func NewGatewayServiceHTTPClient(client *http.Client) GatewayServiceHTTPClient {
 	return &GatewayServiceHTTPClientImpl{client}
-}
-
-// CreateLLMResponse CreateLLMResponse performs a non-streaming LLM call.
-func (c *GatewayServiceHTTPClientImpl) CreateLLMResponse(ctx context.Context, in *LLMRequest, opts ...http.CallOption) (*LLMResponse, error) {
-	var out LLMResponse
-	pattern := "/v1/llm"
-	path := http.BuildPath(pattern, in)
-	opts = append([]http.CallOption{
-		http.Accept("application/protojson"),
-		http.ContentType("application/protojson"),
-		http.Operation(OperationGatewayServiceCreateLLMResponse),
-		http.PathTemplate(pattern),
-	}, opts...)
-	err := c.cc.Invoke(ctx, "POST", path, in, &out, opts...)
-	if err != nil {
-		return nil, err
-	}
-	return &out, nil
 }
 
 // GetMetrics GetMetrics returns token, latency, and error statistics grouped by model,

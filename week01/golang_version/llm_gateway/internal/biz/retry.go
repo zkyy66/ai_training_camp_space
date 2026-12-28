@@ -10,16 +10,18 @@ import (
 const (
 	defaultMaxAttempts    = 3
 	defaultRetryBaseDelay = 500 * time.Millisecond
-	// maxRetryJitter is the upper bound of the random jitter added to every
-	// backoff delay, so concurrent retries do not line up on the same instant.
-	maxRetryJitter = 100 * time.Millisecond
 )
 
-// RetryPolicy bounds exponential backoff with jitter: attempt n waits
-// BaseDelay * 2^(n-1) + rand[0, 100ms). MaxAttempts counts the first call.
+// RetryPolicy bounds exponential backoff with jitter: attempt n waits in
+// [cap/2, cap] where cap = BaseDelay * 2^(n-1), so the delay never exceeds the
+// exponential cap for that attempt. MaxAttempts counts the first call.
 type RetryPolicy struct {
 	MaxAttempts int
 	BaseDelay   time.Duration
+	// sleep and jitter are injectable for deterministic tests; nil means the
+	// real timer and rand.N.
+	sleep  func(context.Context, time.Duration) error
+	jitter func(cap time.Duration) time.Duration
 }
 
 func (p RetryPolicy) normalized() RetryPolicy {
@@ -49,11 +51,25 @@ func IsRetryable(err error) bool {
 	return false
 }
 
-// backoff waits for the delay of the given (1-based) failed attempt. It
-// returns early with ctx.Err() if the caller goes away while waiting.
-func (p RetryPolicy) backoff(ctx context.Context, attempt int) error {
-	delay := p.BaseDelay * time.Duration(1<<(attempt-1))
-	delay += rand.N(maxRetryJitter)
+// backoffDelay returns the wait before the next attempt after the given
+// (1-based) failed attempt. The jitter stays inside [cap/2, cap], so a retry
+// never waits longer than the exponential cap.
+func (p RetryPolicy) backoffDelay(attempt int) time.Duration {
+	cap := p.BaseDelay * time.Duration(1<<(attempt-1))
+	if cap <= 0 {
+		return 0
+	}
+	if p.jitter != nil {
+		return p.jitter(cap)
+	}
+	half := cap / 2
+	return half + rand.N(half+1) // [cap/2, cap]
+}
+
+func (p RetryPolicy) wait(ctx context.Context, delay time.Duration) error {
+	if p.sleep != nil {
+		return p.sleep(ctx, delay)
+	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -62,6 +78,15 @@ func (p RetryPolicy) backoff(ctx context.Context, attempt int) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+// backoff waits for the delay of the given (1-based) failed attempt. It
+// returns early with ctx.Err() if the caller goes away while waiting.
+func (p RetryPolicy) backoff(ctx context.Context, attempt int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return p.wait(ctx, p.backoffDelay(attempt))
 }
 
 // Do runs fn until it succeeds, returns a non-retryable error, or the attempt

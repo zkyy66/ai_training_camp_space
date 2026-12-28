@@ -35,7 +35,8 @@ EOF
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | 上游根地址 |
 | `PRO_RPM` / `FLASH_RPM` | `60` | 按模型独立限流阈值（每分钟请求数） |
 | `GATEWAY_MAX_ATTEMPTS` | `3` | 最大尝试次数（含首次） |
-| `GATEWAY_RETRY_BASE_DELAY` | `0.5` | 指数退避基数（秒） |
+| `GATEWAY_RETRY_BASE_DELAY` | `0.5` | 指数退避基数（秒）；jitter 限制在当次上限 `[cap/2, cap]` 内 |
+| `GATEWAY_RATE_WINDOW_SECONDS` | `60` | 按模型限流的滑动窗口长度（秒） |
 | `PRO_PROVIDER_MODEL` / `FLASH_PROVIDER_MODEL` | `deepseek-v4-pro` / `deepseek-flash` | 上游模型 ID 覆盖 |
 
 ### 模型与协议映射
@@ -49,8 +50,8 @@ EOF
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/v1/llm` | 非流式调用，`response_model=LLMResponse` |
-| POST | `/v1/llm/stream` | SSE 流式，事件为 `content.delta` / `response.completed` / `response.failed` |
+| POST | `/v1/llm` | 统一入口：默认非流式 JSON 响应；`stream=true` 时同路径返回 SSE |
+| POST | `/v1/llm/stream` | SSE 兼容别名，事件为 `content.delta` / `response.completed` / `response.failed` |
 | GET | `/v1/prompts` | 外置模板库中的模板、版本与 `${var}` 变量，支持 `?name=` / `?version=` 过滤 |
 | GET | `/v1/traces` | 每次调用的审计记录（含 token、成本、延迟、TTFT、协议、模板版本） |
 | GET | `/v1/metrics` | 按模型 / 协议 / 模板 / 错误码分类统计 token、成本、延迟、TTFT |
@@ -79,7 +80,11 @@ curl -N -X POST http://127.0.0.1:8000/v1/llm/stream \
   -d '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"只说：你好世界"}]}'
 ```
 
-末尾 `response.completed` 事件包含 `usage` 与 `first_token_latency_ms`。
+末尾 `response.completed` 事件包含 `usage` 与 `first_token_latency_ms`：
+
+- `usage` 字段：`input_tokens` / `output_tokens` / `cached_tokens` / `reasoning_tokens` / `cache_creation_tokens` / `usage_known`。上游没报用量时 `usage_known=false`、计数为 0 占位（不代表真实 0），trace / metrics 的 `unknown_usage_calls` 同步统计；成本仍按 input/output 总价计算。
+- 成功终态：Responses 必须是 `response.completed`，Anthropic 必须是 `message_stop`；上游提前 EOF 或 `response.incomplete` 归为 `upstream_stream_incomplete`（502，可重试）。首块前失败按退避重试，首块后失败在流内发 `response.failed` 并保留已收到的用量。
+- 流式预检（组合校验、模型、限流、模板、适配器）在写响应头之前完成：失败按统一错误信封返回 HTTP 状态码 + JSON（429 带 `Retry-After`），不会先回 200 再在 SSE 里报错。
 
 ### 3. 结构化输出（`response_format` / `response_schema` 均为合法字段）
 
@@ -154,7 +159,24 @@ done
 .venv/bin/python scripts/verify.py
 ```
 
-最近一次运行结果：**19/19 通过**。
+最近一次运行结果：**24/24 通过**（含流式预检 HTTP 契约、统一入口 `stream=true`、未知用量标记、限流窗口过期恢复与持续失败 `attempts` 断言）。
+
+单元测试（`unittest`，19 项，覆盖退避上限内抖动、失败 attempts、用量未知与保留、流式成功终态 / 缺终态 / `response.incomplete`、流式预检 HTTP 响应、限流窗口恢复）：
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+### 评审反馈修复（已落地）
+
+| 项 | 落地做法 |
+|---|---|
+| 统一入口 | `/v1/llm` 按 `stream` 分派 SSE / JSON；`/v1/llm/stream` 保留别名 |
+| 流式终态 | 适配器要求 `response.completed` / `message_stop`；缺终态与 `response.incomplete` → `upstream_stream_incomplete`（502，可重试） |
+| 用量口径 | `Usage` 增加 `cached_tokens` / `reasoning_tokens` / `cache_creation_tokens` / `usage_known`；trace / metrics 同步字段与 `unknown_usage_calls`；结构化校验失败与流式中断保留已收用量 |
+| 退避 | jitter 限制在 `[cap/2, cap]`；`retry_call` 在异常上保留真实 `attempts`，失败 trace 不再显示 0 |
+| 流式预检 | `prepare_stream` 在 `StreamingResponse` 之前完成全部预检（含 `stream` + schema 的 400 `unsupported_combination`） |
+| 限流窗口 | 窗口可配置（`GATEWAY_RATE_WINDOW_SECONDS`），验收脚本用 1 秒窗口验证 429 → 过期恢复 200 |
 
 ## 五、项目结构
 
@@ -168,14 +190,15 @@ service/adapters/factory.py      适配器注册表与工厂（按 protocol 路�
 service/adapters/common.py       httpx 直调、异常归一化、SSE 解析、TTFT 计时
 service/adapters/openai_responses.py   OpenAI Responses API 适配器
 service/adapters/anthropic_messages.py Anthropic Messages API 适配器
-service/gateway_service.py       限流、退避重试、结构化校验、SSE 编排
-service/error_codes.py           统一错误码目录
-service/rate_limit.py            按模型独立的 60 秒滑动窗口
-service/retry.py                 指数退避重试
+service/gateway_service.py       预检、限流、退避重试、结构化校验、SSE 编排
+service/error_codes.py           统一错误码目录（含 upstream_stream_incomplete）
+service/rate_limit.py            按模型独立的滑动窗口（默认 60 秒，可配置）
+service/retry.py                 指数退避重试（jitter 在 [cap/2, cap] 内）
 service/metrics.py               分类统计聚合
 service/trace_service.py         调用审计落内存并打日志
 service/prompt_service.py        外置模板加载、列表查询与变量替换
-scripts/verify.py                六大功能验收脚本
+tests/test_gateway.py            19 项 unittest（退避 / 用量 / 流式终态 / 流式预检 / 限流窗口）
+scripts/verify.py                24 项验收脚本
 ```
 
 ---
@@ -194,7 +217,7 @@ scripts/verify.py                六大功能验收脚本
 | 结构化输出 | 请求字段叫 `response_schema`（不是 `response_format`），且 `extra="forbid"`；支持 `json_schema` / `json_object` + `jsonschema.validate` 兜底 | 兼容 `response_format` 字段名；Responses 用 `text.format`，Anthropic 用 `output_format` / 提示约束 + 网关层校验 | ✅ 已落地（另加系统级 schema 约束） |
 | 提示词版本管理 | `PROMPT_TEMPLATES` 硬编码在 `config.py`，仅 `knowledge_decision v1`；`${var}` 变量替换、版本引用已可用 | 模板外置成 JSON / 独立模块，补多版本样例；加 `/v1/prompts` 便于验收证明「模板存储」 | ✅ 已落地：`prompts/templates.json` 外置 3 个样例（含 `knowledge_decision` v1/v2），`service/prompt_service.py` 加载与渲染，`GET /v1/prompts` 查询，trace / metrics 记录模板版本 |
 | 可观测性 | `CALL_TRACES` 内存列表 + `logger.info`，有单次 token / cost / latency；没有分类统计、没有 TTFT | `CallTrace` 加 `first_token_latency_ms`；新增 `/v1/metrics` 按 model / 协议 / 模板 / 状态汇总 token、延迟、成本 | ✅ 已落地（并加 `protocol`） |
-| 韧性基础 | `is_retryable` 只认 OpenAI SDK 异常；重试 `range(2)` 即仅 2 次尝试、固定 `sleep(0.1)`；完全没有限流和 429 | 统一错误码表 + 指数退避（带 jitter）+ 按 model 独立令牌桶 / 滑动窗口，超限返回 HTTP 429 + `Retry-After` | ✅ 已落地（60 秒滑动窗口） |
+| 韧性基础 | `is_retryable` 只认 OpenAI SDK 异常；重试 `range(2)` 即仅 2 次尝试、固定 `sleep(0.1)`；完全没有限流和 429 | 统一错误码表 + 指数退避（带 jitter）+ 按 model 独立滑动窗口，超限返回 HTTP 429 + `Retry-After` | ✅ 已落地（默认 60 秒，可用 `GATEWAY_RATE_WINDOW_SECONDS` 配置；jitter 在 `[cap/2, cap]` 内） |
 
 ### B. 两种上游 API 协议的区别（实测确认）
 
@@ -234,11 +257,12 @@ OpenAI Responses Adapter        Anthropic Messages Adapter
 2. **Anthropic 端点**：已实测官方同时支持两种协议，共用 `DEEPSEEK_API_KEY`，无需代理。
 3. **重试语义**：最多 3 次总尝试（含首次），指数退避 + jitter；仅对可重试的上游错误（超时、连接错误、5xx、上游 429）重试，网关自身限流 429 不重试。
 4. **主备 fallback**：关闭自动跨协议切换，按 `model` 固定路由（配置中保留 `fallback_model` 字段备用）。
-5. **限流阈值**：每模型独立 60 秒滑动窗口，默认 60 RPM，通过 `PRO_RPM` / `FLASH_RPM` 配置，超限 429 + `Retry-After`。
+5. **限流阈值**：每模型独立滑动窗口（默认 60 秒，`GATEWAY_RATE_WINDOW_SECONDS` 可改），默认 60 RPM，通过 `PRO_RPM` / `FLASH_RPM` 配置，超限 429 + `Retry-After`。
 
 ### E. 建议落地顺序（均已执行）
 
 1. ✅ 配置 + 适配器抽象与工厂
 2. ✅ 两个协议适配器（含异常归一化、usage、TTFT）
 3. ✅ 横切层（限流、退避重试、统一错误码、metrics 统计）
-4. ✅ README（启动指南 + curl 示例）+ 覆盖全部功能点的验证脚本（`scripts/verify.py`，19/19 通过）
+4. ✅ README（启动指南 + curl 示例）+ 覆盖全部功能点的验证脚本（`scripts/verify.py`，24/24 通过）+ 单元测试 19 项
+5. ✅ 评审反馈修复：统一入口 `stream=true` 分派 SSE、流式成功终态校验、用量分类与 `usage_known`、退避抖动上限、流式预检前置、限流窗口可配置与恢复断言

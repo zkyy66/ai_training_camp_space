@@ -203,8 +203,10 @@ type LLM struct {
 	PromptsFile string `protobuf:"bytes,6,opt,name=prompts_file,json=promptsFile,proto3" json:"prompts_file,omitempty"`
 	// Default upstream timeout when a request omits timeout_seconds.
 	DefaultTimeout *durationpb.Duration `protobuf:"bytes,7,opt,name=default_timeout,json=defaultTimeout,proto3" json:"default_timeout,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Sliding window length for the per-model RPM limit. Defaults to 60s.
+	RateWindow    *durationpb.Duration `protobuf:"bytes,8,opt,name=rate_window,json=rateWindow,proto3" json:"rate_window,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *LLM) Reset() {
@@ -282,6 +284,13 @@ func (x *LLM) GetPromptsFile() string {
 func (x *LLM) GetDefaultTimeout() *durationpb.Duration {
 	if x != nil {
 		return x.DefaultTimeout
+	}
+	return nil
+}
+
+func (x *LLM) GetRateWindow() *durationpb.Duration {
+	if x != nil {
+		return x.RateWindow
 	}
 	return nil
 }
@@ -669,7 +678,7 @@ const file_conf_conf_proto_rawDesc = "" +
 	"\anetwork\x18\x01 \x01(\tR\anetwork\x12\x12\n" +
 	"\x04addr\x18\x02 \x01(\tR\x04addr\x12<\n" +
 	"\fread_timeout\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\vreadTimeout\x12>\n" +
-	"\rwrite_timeout\x18\x04 \x01(\v2\x19.google.protobuf.DurationR\fwriteTimeout\"\xa1\x04\n" +
+	"\rwrite_timeout\x18\x04 \x01(\v2\x19.google.protobuf.DurationR\fwriteTimeout\"\xdd\x04\n" +
 	"\x03LLM\x12\x19\n" +
 	"\bbase_url\x18\x01 \x01(\tR\abaseUrl\x12\x1e\n" +
 	"\vapi_key_env\x18\x02 \x01(\tR\tapiKeyEnv\x12-\n" +
@@ -677,7 +686,9 @@ const file_conf_conf_proto_rawDesc = "" +
 	"\fmax_attempts\x18\x04 \x01(\x05R\vmaxAttempts\x12C\n" +
 	"\x10retry_base_delay\x18\x05 \x01(\v2\x19.google.protobuf.DurationR\x0eretryBaseDelay\x12!\n" +
 	"\fprompts_file\x18\x06 \x01(\tR\vpromptsFile\x12B\n" +
-	"\x0fdefault_timeout\x18\a \x01(\v2\x19.google.protobuf.DurationR\x0edefaultTimeout\x1a\xe0\x01\n" +
+	"\x0fdefault_timeout\x18\a \x01(\v2\x19.google.protobuf.DurationR\x0edefaultTimeout\x12:\n" +
+	"\vrate_window\x18\b \x01(\v2\x19.google.protobuf.DurationR\n" +
+	"rateWindow\x1a\xe0\x01\n" +
 	"\x05Model\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12%\n" +
 	"\x0eprovider_model\x18\x02 \x01(\tR\rproviderModel\x12\x1a\n" +
@@ -722,15 +733,16 @@ var file_conf_conf_proto_depIdxs = []int32{
 	8,  // 7: kratos.api.LLM.models:type_name -> kratos.api.LLM.Model
 	9,  // 8: kratos.api.LLM.retry_base_delay:type_name -> google.protobuf.Duration
 	9,  // 9: kratos.api.LLM.default_timeout:type_name -> google.protobuf.Duration
-	9,  // 10: kratos.api.Server.HTTP.timeout:type_name -> google.protobuf.Duration
-	9,  // 11: kratos.api.Server.GRPC.timeout:type_name -> google.protobuf.Duration
-	9,  // 12: kratos.api.Data.Redis.read_timeout:type_name -> google.protobuf.Duration
-	9,  // 13: kratos.api.Data.Redis.write_timeout:type_name -> google.protobuf.Duration
-	14, // [14:14] is the sub-list for method output_type
-	14, // [14:14] is the sub-list for method input_type
-	14, // [14:14] is the sub-list for extension type_name
-	14, // [14:14] is the sub-list for extension extendee
-	0,  // [0:14] is the sub-list for field type_name
+	9,  // 10: kratos.api.LLM.rate_window:type_name -> google.protobuf.Duration
+	9,  // 11: kratos.api.Server.HTTP.timeout:type_name -> google.protobuf.Duration
+	9,  // 12: kratos.api.Server.GRPC.timeout:type_name -> google.protobuf.Duration
+	9,  // 13: kratos.api.Data.Redis.read_timeout:type_name -> google.protobuf.Duration
+	9,  // 14: kratos.api.Data.Redis.write_timeout:type_name -> google.protobuf.Duration
+	15, // [15:15] is the sub-list for method output_type
+	15, // [15:15] is the sub-list for method input_type
+	15, // [15:15] is the sub-list for extension type_name
+	15, // [15:15] is the sub-list for extension extendee
+	0,  // [0:15] is the sub-list for field type_name
 }
 
 func init() { file_conf_conf_proto_init() }

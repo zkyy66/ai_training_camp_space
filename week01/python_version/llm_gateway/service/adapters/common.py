@@ -111,8 +111,54 @@ class FirstTokenTimer:
             self.first_token_latency_ms = int((time.perf_counter() - self.started) * 1000)
 
 
-def usage_from_tokens(input_tokens: int | None, output_tokens: int | None) -> Usage:
-    return Usage(input_tokens=input_tokens or 0, output_tokens=output_tokens or 0)
+def usage_from_tokens(
+    input_tokens: int | None,
+    output_tokens: int | None,
+    *,
+    cached_tokens: int | None = None,
+    reasoning_tokens: int | None = None,
+    cache_creation_tokens: int | None = None,
+) -> Usage:
+    # 上游没有同时给出 input/output 时视为未上报用量，而不是上报了 0。
+    if input_tokens is None or output_tokens is None:
+        return Usage.unknown()
+    return Usage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cached_tokens=cached_tokens or 0,
+        reasoning_tokens=reasoning_tokens or 0,
+        cache_creation_tokens=cache_creation_tokens or 0,
+    )
+
+
+def usage_from_responses(raw: object) -> Usage:
+    # OpenAI Responses: input_tokens_details.cached_tokens / output_tokens_details.reasoning_tokens。
+    if not isinstance(raw, dict):
+        return Usage.unknown()
+    input_details = raw.get("input_tokens_details")
+    output_details = raw.get("output_tokens_details")
+    return usage_from_tokens(
+        raw.get("input_tokens"),
+        raw.get("output_tokens"),
+        cached_tokens=input_details.get("cached_tokens") if isinstance(input_details, dict) else None,
+        reasoning_tokens=output_details.get("reasoning_tokens") if isinstance(output_details, dict) else None,
+    )
+
+
+def usage_from_anthropic(raw: object, *, known: bool | None = None) -> Usage:
+    # Anthropic Messages: cache_read_input_tokens / cache_creation_input_tokens。
+    if not isinstance(raw, dict):
+        return Usage.unknown()
+    if known is None:
+        known = raw.get("input_tokens") is not None and raw.get("output_tokens") is not None
+    if not known:
+        return Usage.unknown()
+    return Usage(
+        input_tokens=raw.get("input_tokens") or 0,
+        output_tokens=raw.get("output_tokens") or 0,
+        cached_tokens=raw.get("cache_read_input_tokens") or 0,
+        cache_creation_tokens=raw.get("cache_creation_input_tokens") or 0,
+    )
 
 
 def schema_constraint(response_schema: dict[str, Any]) -> str:

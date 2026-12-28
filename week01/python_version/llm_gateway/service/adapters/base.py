@@ -19,15 +19,18 @@ class StreamResult:
 
 class UpstreamError(GatewayError):
     # 各协议 SDK/HTTP 异常统一归一化为此异常，retryable 供重试层判断。
+    # usage 携带出错前上游已经上报的用量，失败 trace 据此记账。
     def __init__(
         self,
         code: str,
         message: str,
         status_code: int = 502,
         retryable: bool = False,
+        usage: Usage | None = None,
     ) -> None:
         super().__init__(code, message, status_code)
         self.retryable = retryable
+        self.usage = usage
 
 
 class Provider(Protocol):

@@ -24,6 +24,10 @@ type CallTrace struct {
 	PromptVersion       string    `json:"prompt_version"`
 	InputTokens         int64     `json:"input_tokens"`
 	OutputTokens        int64     `json:"output_tokens"`
+	CachedTokens        int64     `json:"cached_tokens"`
+	ReasoningTokens     int64     `json:"reasoning_tokens"`
+	CacheCreationTokens int64     `json:"cache_creation_tokens"`
+	UsageKnown          bool      `json:"usage_known"`
 	CostUSD             float64   `json:"cost_usd"`
 	LatencyMs           int64     `json:"latency_ms"`
 	FirstTokenLatencyMs *int64    `json:"first_token_latency_ms"`

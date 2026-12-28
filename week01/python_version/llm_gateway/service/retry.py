@@ -16,9 +16,16 @@ def is_retryable(exc: Exception) -> bool:
     return isinstance(exc, UpstreamError) and exc.retryable
 
 
+def backoff_delay(attempt: int, rng: random.Random | None = None) -> float:
+    # 第 n 次失败的等待上限为 BASE_DELAY * 2^(n-1)；jitter 取值在 [cap/2, cap]，
+    # 因此等待时间永远不会超过当次指数上限。
+    cap = BASE_DELAY * (2 ** (attempt - 1))
+    rnd = rng or random
+    return rnd.uniform(cap * 0.5, cap)
+
+
 async def backoff(attempt: int) -> None:
-    delay = BASE_DELAY * (2 ** (attempt - 1)) + random.uniform(0, 0.1)
-    await asyncio.sleep(delay)
+    await asyncio.sleep(backoff_delay(attempt))
 
 
 async def retry_call(fn: Callable[[], Awaitable[T]]) -> tuple[T, int]:
@@ -26,6 +33,8 @@ async def retry_call(fn: Callable[[], Awaitable[T]]) -> tuple[T, int]:
         try:
             return await fn(), attempt
         except Exception as exc:
+            # 把实际尝试次数挂到异常上，失败 trace 才能记录真实次数而不是 0。
+            setattr(exc, "attempts", attempt)
             if attempt >= MAX_ATTEMPTS or not is_retryable(exc):
                 raise
             await backoff(attempt)

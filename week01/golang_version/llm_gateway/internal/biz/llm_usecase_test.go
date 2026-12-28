@@ -313,6 +313,11 @@ func TestCompleteStructuredErrors(t *testing.T) {
 		if len(traces) != 1 || traces[0].Status != TraceStatusFailed || traces[0].ErrorCode != "invalid_json" || traces[0].Attempts != 1 {
 			t.Errorf("traces = %+v", traces)
 		}
+		// The upstream call succeeded before validation failed, so the failure
+		// trace keeps the consumed usage instead of marking it unknown.
+		if traces[0].InputTokens != 5 || traces[0].OutputTokens != 2 || !traces[0].UsageKnown {
+			t.Errorf("failure trace usage = %+v, want consumed 5/2 known", traces[0])
+		}
 	})
 
 	t.Run("schema violation", func(t *testing.T) {
@@ -332,6 +337,9 @@ func TestCompleteStructuredErrors(t *testing.T) {
 		traces := uc.ListTraces()
 		if traces[0].ErrorCode != "schema_validation_failed" {
 			t.Errorf("error_code = %q", traces[0].ErrorCode)
+		}
+		if traces[0].InputTokens != 5 || traces[0].OutputTokens != 2 || !traces[0].UsageKnown || traces[0].Attempts != 1 {
+			t.Errorf("failure trace = %+v, want consumed usage and attempts=1", traces[0])
 		}
 	})
 
@@ -381,9 +389,10 @@ func TestCompleteRetryPolicy(t *testing.T) {
 		if complete, _ := provider.counts(); complete != 3 {
 			t.Errorf("provider calls = %d, want 3", complete)
 		}
-		// Backoff: 10ms + jitter, then 20ms + jitter => at least 30ms.
-		if elapsed < 30*time.Millisecond {
-			t.Errorf("elapsed = %v, want >= 30ms (exponential backoff)", elapsed)
+		// Jitter stays within [cap/2, cap]: attempt 1 cap=10ms -> [5,10]ms,
+		// attempt 2 cap=20ms -> [10,20]ms, so the total is at least 15ms.
+		if elapsed < 15*time.Millisecond {
+			t.Errorf("elapsed = %v, want >= 15ms (bounded exponential backoff)", elapsed)
 		}
 		traces := uc.ListTraces()
 		if len(traces) != 1 || traces[0].Status != TraceStatusSuccess || traces[0].Attempts != 3 {
@@ -430,6 +439,9 @@ func TestCompleteRetryPolicy(t *testing.T) {
 		traces := uc.ListTraces()
 		if traces[0].Attempts != 3 || traces[0].Status != TraceStatusFailed {
 			t.Errorf("trace = %+v", traces[0])
+		}
+		if traces[0].UsageKnown || traces[0].InputTokens != 0 || traces[0].OutputTokens != 0 {
+			t.Errorf("failed call must record unknown zero usage: %+v", traces[0])
 		}
 	})
 }
@@ -772,6 +784,9 @@ func TestStreamFailureBeforeDeltaReturnsError(t *testing.T) {
 	if len(traces) != 1 || traces[0].Status != TraceStatusFailed || traces[0].ErrorCode != "upstream_bad_request" {
 		t.Errorf("traces = %+v", traces)
 	}
+	if traces[0].UsageKnown {
+		t.Errorf("stream failure without usage must record usage_known=false: %+v", traces[0])
+	}
 }
 
 func TestStreamPreflightErrors(t *testing.T) {
@@ -899,5 +914,286 @@ func TestComputeMetrics(t *testing.T) {
 	}
 	if summary.ByErrorCode["upstream_timeout"] != 1 || summary.ByErrorCode["rate_limited"] != 1 {
 		t.Errorf("by_error_code = %v", summary.ByErrorCode)
+	}
+}
+
+// ---- review-feedback regression tests -------------------------------------
+
+// TestBackoffDelayWithinExponentialCap verifies the jitter is bounded by the
+// exponential cap of the current attempt: delay in [cap/2, cap].
+func TestBackoffDelayWithinExponentialCap(t *testing.T) {
+	policy := RetryPolicy{MaxAttempts: 3, BaseDelay: 100 * time.Millisecond}
+	for attempt := 1; attempt <= 4; attempt++ {
+		cap := 100 * time.Millisecond * time.Duration(1<<(attempt-1))
+		half := cap / 2
+		for i := 0; i < 200; i++ {
+			delay := policy.backoffDelay(attempt)
+			if delay < half || delay > cap {
+				t.Fatalf("attempt %d delay = %v, want within [%v, %v]", attempt, delay, half, cap)
+			}
+		}
+	}
+
+	// Injected jitter hooks let tests pin both ends of the interval.
+	low := RetryPolicy{BaseDelay: 80 * time.Millisecond, jitter: func(cap time.Duration) time.Duration { return cap / 2 }}
+	high := RetryPolicy{BaseDelay: 80 * time.Millisecond, jitter: func(cap time.Duration) time.Duration { return cap }}
+	if got := low.backoffDelay(2); got != 80*time.Millisecond {
+		t.Errorf("low jitter delay = %v, want 80ms (cap/2 of 160ms)", got)
+	}
+	if got := high.backoffDelay(2); got != 160*time.Millisecond {
+		t.Errorf("high jitter delay = %v, want 160ms (cap)", got)
+	}
+}
+
+// TestRetryDoSleepsWithinBounds captures the actual delays through the
+// injectable sleep hook.
+func TestRetryDoSleepsWithinBounds(t *testing.T) {
+	var delays []time.Duration
+	policy := RetryPolicy{
+		MaxAttempts: 3,
+		BaseDelay:   10 * time.Millisecond,
+		jitter:      func(cap time.Duration) time.Duration { return cap / 2 },
+		sleep: func(_ context.Context, delay time.Duration) error {
+			delays = append(delays, delay)
+			return nil
+		},
+	}
+	attempts := 0
+	_, err := policy.Do(context.Background(), func() error {
+		attempts++
+		return UpstreamTimeout()
+	})
+	requireGatewayErrorCode(t, err, v1.ErrorReason_UPSTREAM_TIMEOUT)
+	if attempts != 3 {
+		t.Errorf("attempts = %d, want 3", attempts)
+	}
+	if len(delays) != 2 || delays[0] != 5*time.Millisecond || delays[1] != 10*time.Millisecond {
+		t.Errorf("delays = %v, want [5ms 10ms]", delays)
+	}
+}
+
+// TestRateLimitWindowConfigurable verifies llm.rate_window drives the sliding
+// window, the Retry-After value, and that a call recovers after the window.
+func TestRateLimitWindowConfigurable(t *testing.T) {
+	provider := &fakeProvider{protocol: ProtocolOpenAIResponses}
+	uc := newTestUsecase(t, defaultFactory(provider), func(cfg *conf.LLM) {
+		cfg.RateWindow = durationpb.New(10 * time.Second)
+		cfg.Models[0].Rpm = 1
+	})
+	if uc.limiter.window != 10*time.Second {
+		t.Fatalf("limiter window = %v, want 10s", uc.limiter.window)
+	}
+
+	now := time.Unix(1000, 0)
+	uc.limiter.nowFunc = func() time.Time { return now }
+
+	if _, err := uc.Complete(context.Background(), demoRequest()); err != nil {
+		t.Fatalf("first call error = %v", err)
+	}
+	_, err := uc.Complete(context.Background(), demoRequest())
+	ge := requireGatewayErrorCode(t, err, v1.ErrorReason_RATE_LIMITED)
+	if ge.RetryAfter != 10 {
+		t.Errorf("retry_after = %d, want 10", ge.RetryAfter)
+	}
+
+	now = now.Add(4 * time.Second)
+	_, err = uc.Complete(context.Background(), demoRequest())
+	ge = requireGatewayErrorCode(t, err, v1.ErrorReason_RATE_LIMITED)
+	if ge.RetryAfter != 6 {
+		t.Errorf("retry_after after 4s = %d, want 6", ge.RetryAfter)
+	}
+
+	now = now.Add(6*time.Second + time.Millisecond)
+	if _, err := uc.Complete(context.Background(), demoRequest()); err != nil {
+		t.Fatalf("call after window expired error = %v", err)
+	}
+}
+
+func TestRateLimitWindowDefaultFallback(t *testing.T) {
+	if got := NewModelRateLimiter(0).window; got != defaultRateLimitWindow {
+		t.Errorf("window = %v, want default %v", got, defaultRateLimitWindow)
+	}
+	if got := NewModelRateLimiter(-time.Second).window; got != defaultRateLimitWindow {
+		t.Errorf("window = %v, want default %v", got, defaultRateLimitWindow)
+	}
+	uc := newTestUsecase(t, defaultFactory(&fakeProvider{}), nil)
+	if uc.limiter.window != 60*time.Second {
+		t.Errorf("default usecase window = %v, want 60s", uc.limiter.window)
+	}
+}
+
+// TestUsageDimensionsInTraceAndMetrics covers cached/reasoning/cache_creation
+// propagation and usage_known on successful calls.
+func TestUsageDimensionsInTraceAndMetrics(t *testing.T) {
+	provider := &fakeProvider{
+		protocol: ProtocolOpenAIResponses,
+		completeFn: func(context.Context, *CompletionRequest) (*Completion, error) {
+			return &Completion{
+				Content: "ok",
+				Usage: Usage{
+					InputTokens:         100,
+					OutputTokens:        40,
+					CachedTokens:        30,
+					ReasoningTokens:     12,
+					CacheCreationTokens: 7,
+				},
+			}, nil
+		},
+	}
+	uc := newTestUsecase(t, defaultFactory(provider), nil)
+	resp, err := uc.Complete(context.Background(), demoRequest())
+	if err != nil {
+		t.Fatalf("Complete() error = %v", err)
+	}
+	if resp.Usage.CachedTokens != 30 || resp.Usage.ReasoningTokens != 12 || resp.Usage.CacheCreationTokens != 7 || !resp.Usage.Known() {
+		t.Errorf("usage = %+v", resp.Usage)
+	}
+	trace := uc.ListTraces()[0]
+	if trace.CachedTokens != 30 || trace.ReasoningTokens != 12 || trace.CacheCreationTokens != 7 || !trace.UsageKnown {
+		t.Errorf("trace = %+v", trace)
+	}
+	// Cost still uses input/output only: (100*1.0 + 40*4.0) / 1e6 = 0.00026.
+	if diff := trace.CostUSD - 0.00026; diff > 1e-12 || diff < -1e-12 {
+		t.Errorf("cost = %v, want 0.00026", trace.CostUSD)
+	}
+	totals := uc.GetMetrics().Totals
+	if totals.CachedTokens != 30 || totals.ReasoningTokens != 12 || totals.CacheCreationTokens != 7 || totals.UnknownUsageCalls != 0 {
+		t.Errorf("metrics totals = %+v", totals)
+	}
+}
+
+func TestUnknownUsageRecordedInTraceAndMetrics(t *testing.T) {
+	provider := &fakeProvider{
+		protocol: ProtocolOpenAIResponses,
+		completeFn: func(context.Context, *CompletionRequest) (*Completion, error) {
+			return &Completion{Content: "ok", Usage: UnknownUsage()}, nil
+		},
+		streamFn: func(_ context.Context, _ *CompletionRequest, onDelta func(string) error) (*StreamResult, error) {
+			if err := onDelta("hi"); err != nil {
+				return nil, err
+			}
+			return &StreamResult{Usage: UnknownUsage()}, nil
+		},
+	}
+	uc := newTestUsecase(t, defaultFactory(provider), nil)
+	if _, err := uc.Complete(context.Background(), demoRequest()); err != nil {
+		t.Fatalf("Complete() error = %v", err)
+	}
+	var events []StreamEvent
+	if err := uc.Stream(context.Background(), demoRequest(), func(event StreamEvent) error {
+		events = append(events, event)
+		return nil
+	}); err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+
+	completed := events[len(events)-1]
+	if completed.Type != StreamEventCompleted || completed.Usage.Known() {
+		t.Errorf("completed event = %+v, want unknown usage", completed)
+	}
+	traces := uc.ListTraces()
+	if len(traces) != 2 {
+		t.Fatalf("traces = %d, want 2", len(traces))
+	}
+	for i, trace := range traces {
+		if trace.UsageKnown || trace.InputTokens != 0 || trace.OutputTokens != 0 {
+			t.Errorf("trace[%d] = %+v, want usage_known=false with zero counters", i, trace)
+		}
+	}
+	summary := uc.GetMetrics()
+	if summary.Totals.UnknownUsageCalls != 2 {
+		t.Errorf("unknown_usage_calls = %d, want 2", summary.Totals.UnknownUsageCalls)
+	}
+	if summary.ByModel["deepseek-v4-pro"].UnknownUsageCalls != 2 {
+		t.Errorf("by_model unknown_usage_calls = %+v", summary.ByModel["deepseek-v4-pro"])
+	}
+}
+
+// TestStreamFailureKeepsPartialUsage: a stream that emitted text and then
+// failed must keep the usage reported before the failure on the trace.
+func TestStreamFailureKeepsPartialUsage(t *testing.T) {
+	provider := &fakeProvider{
+		streamFn: func(_ context.Context, _ *CompletionRequest, onDelta func(string) error) (*StreamResult, error) {
+			if err := onDelta("部分"); err != nil {
+				return nil, err
+			}
+			return &StreamResult{Usage: Usage{InputTokens: 20, CachedTokens: 5}}, UpstreamStreamFailed("中断")
+		},
+	}
+	uc := newTestUsecase(t, defaultFactory(provider), nil)
+	var events []StreamEvent
+	err := uc.Stream(context.Background(), demoRequest(), func(event StreamEvent) error {
+		events = append(events, event)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Stream() error = %v, want nil (reported in-band)", err)
+	}
+	if len(events) != 2 || events[1].Type != StreamEventFailed {
+		t.Fatalf("events = %+v", events)
+	}
+	trace := uc.ListTraces()[0]
+	if trace.Status != TraceStatusFailed || trace.ErrorCode != "upstream_stream_failed" || trace.Attempts != 1 {
+		t.Errorf("trace = %+v", trace)
+	}
+	if trace.InputTokens != 20 || trace.CachedTokens != 5 || !trace.UsageKnown {
+		t.Errorf("trace usage = %+v, want partial 20/5 known", trace)
+	}
+}
+
+// TestStreamIncompleteBeforeDeltaRetriesAndKeepsUsage: an incomplete stream
+// (missing success terminal) is retryable before the first delta and the
+// failure trace keeps the usage of the last attempt.
+func TestStreamIncompleteBeforeDeltaRetriesAndKeepsUsage(t *testing.T) {
+	provider := &fakeProvider{
+		streamFn: func(context.Context, *CompletionRequest, func(string) error) (*StreamResult, error) {
+			return &StreamResult{Usage: Usage{InputTokens: 7}}, UpstreamStreamIncomplete("提前结束")
+		},
+	}
+	uc := newTestUsecase(t, defaultFactory(provider), nil)
+	emitted := 0
+	err := uc.Stream(context.Background(), demoRequest(), func(StreamEvent) error {
+		emitted++
+		return nil
+	})
+	ge := requireGatewayErrorCode(t, err, v1.ErrorReason_UPSTREAM_STREAM_INCOMPLETE)
+	if ge.HTTPStatus != 502 || !ge.Retryable {
+		t.Errorf("status/retryable = %d/%v", ge.HTTPStatus, ge.Retryable)
+	}
+	if emitted != 0 {
+		t.Errorf("emitted = %d, want 0", emitted)
+	}
+	if _, streams := provider.counts(); streams != 3 {
+		t.Errorf("stream calls = %d, want 3", streams)
+	}
+	trace := uc.ListTraces()[0]
+	if trace.ErrorCode != "upstream_stream_incomplete" || trace.Attempts != 3 || trace.InputTokens != 7 || !trace.UsageKnown {
+		t.Errorf("trace = %+v, want attempts=3 and partial 7 tokens known", trace)
+	}
+}
+
+func TestStreamSchemaPreflightRejectsBeforeProvider(t *testing.T) {
+	provider := &fakeProvider{}
+	uc := newTestUsecase(t, defaultFactory(provider), nil)
+	req := demoRequest()
+	req.ResponseSchema = demoPersonSchema()
+	emitted := 0
+	err := uc.Stream(context.Background(), req, func(StreamEvent) error {
+		emitted++
+		return nil
+	})
+	ge := requireGatewayErrorCode(t, err, v1.ErrorReason_UNSUPPORTED_COMBINATION)
+	if ge.HTTPStatus != 400 {
+		t.Errorf("status = %d, want 400", ge.HTTPStatus)
+	}
+	if emitted != 0 {
+		t.Errorf("emitted = %d, want 0", emitted)
+	}
+	if _, streams := provider.counts(); streams != 0 {
+		t.Errorf("stream calls = %d, want 0", streams)
+	}
+	trace := uc.ListTraces()[0]
+	if trace.ErrorCode != "unsupported_combination" || trace.Attempts != 0 || trace.UsageKnown {
+		t.Errorf("trace = %+v", trace)
 	}
 }

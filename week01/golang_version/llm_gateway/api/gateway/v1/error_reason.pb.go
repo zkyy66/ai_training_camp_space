@@ -46,6 +46,9 @@ const (
 	ErrorReason_UPSTREAM_SERVER_ERROR     ErrorReason = 12
 	ErrorReason_UPSTREAM_BAD_REQUEST      ErrorReason = 13
 	ErrorReason_UPSTREAM_STREAM_FAILED    ErrorReason = 14
+	// The upstream stream ended (EOF or response.incomplete) before its success
+	// terminal event (response.completed / message_stop).
+	ErrorReason_UPSTREAM_STREAM_INCOMPLETE ErrorReason = 20
 	// Structured output failures.
 	ErrorReason_INVALID_JSON             ErrorReason = 15
 	ErrorReason_SCHEMA_VALIDATION_FAILED ErrorReason = 16
@@ -73,6 +76,7 @@ var (
 		12: "UPSTREAM_SERVER_ERROR",
 		13: "UPSTREAM_BAD_REQUEST",
 		14: "UPSTREAM_STREAM_FAILED",
+		20: "UPSTREAM_STREAM_INCOMPLETE",
 		15: "INVALID_JSON",
 		16: "SCHEMA_VALIDATION_FAILED",
 		17: "GATEWAY_MISCONFIGURED",
@@ -95,6 +99,7 @@ var (
 		"UPSTREAM_SERVER_ERROR":         12,
 		"UPSTREAM_BAD_REQUEST":          13,
 		"UPSTREAM_STREAM_FAILED":        14,
+		"UPSTREAM_STREAM_INCOMPLETE":    20,
 		"INVALID_JSON":                  15,
 		"SCHEMA_VALIDATION_FAILED":      16,
 		"GATEWAY_MISCONFIGURED":         17,
@@ -135,7 +140,7 @@ var File_gateway_v1_error_reason_proto protoreflect.FileDescriptor
 const file_gateway_v1_error_reason_proto_rawDesc = "" +
 	"\n" +
 	"\x1dgateway/v1/error_reason.proto\x12\n" +
-	"gateway.v1*\x96\x04\n" +
+	"gateway.v1*\xb6\x04\n" +
 	"\vErrorReason\x12\x17\n" +
 	"\x13GATEWAY_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rUNKNOWN_MODEL\x10\x01\x12\x1b\n" +
@@ -152,7 +157,8 @@ const file_gateway_v1_error_reason_proto_rawDesc = "" +
 	"\x19UPSTREAM_CONNECTION_ERROR\x10\v\x12\x19\n" +
 	"\x15UPSTREAM_SERVER_ERROR\x10\f\x12\x18\n" +
 	"\x14UPSTREAM_BAD_REQUEST\x10\r\x12\x1a\n" +
-	"\x16UPSTREAM_STREAM_FAILED\x10\x0e\x12\x10\n" +
+	"\x16UPSTREAM_STREAM_FAILED\x10\x0e\x12\x1e\n" +
+	"\x1aUPSTREAM_STREAM_INCOMPLETE\x10\x14\x12\x10\n" +
 	"\fINVALID_JSON\x10\x0f\x12\x1c\n" +
 	"\x18SCHEMA_VALIDATION_FAILED\x10\x10\x12\x19\n" +
 	"\x15GATEWAY_MISCONFIGURED\x10\x11\x12\x1a\n" +

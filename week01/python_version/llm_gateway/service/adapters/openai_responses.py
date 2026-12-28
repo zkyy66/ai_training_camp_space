@@ -9,7 +9,7 @@ from service.adapters.common import (
     post_json,
     schema_constraint,
     stream_sse,
-    usage_from_tokens,
+    usage_from_responses,
 )
 from service.adapters.factory import register_provider
 
@@ -69,8 +69,7 @@ class OpenAIResponsesAdapter:
 
     @staticmethod
     def _extract_usage(raw: dict[str, Any] | None) -> Usage:
-        raw = raw or {}
-        return usage_from_tokens(raw.get("input_tokens"), raw.get("output_tokens"))
+        return usage_from_responses(raw)
 
     async def complete(
         self,
@@ -94,7 +93,8 @@ class OpenAIResponsesAdapter:
         timeout_seconds: float,
     ) -> AsyncIterator[StreamResult]:
         timer = FirstTokenTimer()
-        usage: Usage | None = None
+        usage = Usage.unknown()
+        saw_terminal = False
         async for _, raw in stream_sse(
             self._endpoint(config),
             self._headers(config),
@@ -112,14 +112,37 @@ class OpenAIResponsesAdapter:
                     yield StreamResult(delta=delta)
             elif event_type == "response.completed":
                 usage = self._extract_usage(event.get("response", {}).get("usage"))
+                saw_terminal = True
+            elif event_type == "response.incomplete":
+                # 上游明确告知响应不完整（如达到输出上限或被截断），不能当成功。
+                details = event.get("response", {}).get("incomplete_details") or {}
+                reason = details.get("reason") if isinstance(details, dict) else None
+                message = f"上游响应不完整: {reason}" if reason else "上游响应不完整"
+                raise UpstreamError("upstream_stream_incomplete", message, 502, True, usage=usage)
             elif event_type == "response.failed":
-                error_obj = event.get("response", {}).get("error") or {}
+                response_obj = event.get("response", {})
+                error_obj = response_obj.get("error") or {}
+                failed_usage = (
+                    self._extract_usage(response_obj.get("usage"))
+                    if response_obj.get("usage")
+                    else usage
+                )
                 raise UpstreamError(
                     "upstream_stream_failed",
                     error_obj.get("message", "上游流式响应失败"),
                     502,
                     True,
+                    usage=failed_usage,
                 )
+        if not saw_terminal:
+            # 上游没有发送 response.completed 就 EOF（断连 / 截断），按失败处理。
+            raise UpstreamError(
+                "upstream_stream_incomplete",
+                "上游流在成功终态 response.completed 之前结束",
+                502,
+                True,
+                usage=usage,
+            )
         yield StreamResult(usage=usage, first_token_latency_ms=timer.first_token_latency_ms)
 
 

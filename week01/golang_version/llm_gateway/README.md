@@ -1,11 +1,12 @@
 # LLM Gateway（Go 版，基于 Kratos v3）
 
 > 本文记录在 `golang_version/llm_gateway` 上重新实现 Python 版 LLM Gateway 时的差异点、注意事项与落地顺序，供改造对照使用。
-> **实施进度**：四步全部完成，验收脚本 `scripts/verify.py` **25/25 通过**。
+> **实施进度**：四步全部完成，并已按评审反馈修复；验收脚本 `scripts/verify.py` **32/32 通过**（真实 DeepSeek 22 项 + 假上游韧性 10 项），单测 76 项通过（另 1 项 live 默认跳过，`go test ./internal/... -race` 全绿）。
 > - 第 ① 步：LLM 配置块、对外契约、DB 强依赖移除、工具链升级（`docs/step1-changes.md`）
 > - 第 ② 步：`biz` 接口与 DO、双协议适配器（OpenAI Responses / Anthropic Messages）与工厂（`docs/step2-changes.md`）
 > - 第 ③ 步：限流、指数退避重试、模板渲染、结构化校验、trace / metrics、service 校验与统一错误信封（`docs/step3-changes.md`）
 > - 第 ④ 步：原生 SSE handler（`POST /v1/llm/stream`）、gRPC 错误映射、验收脚本、README（`docs/step4-changes.md`）
+> - 评审修复：统一入口 `POST /v1/llm` 按 `stream` 分派 SSE、流式成功终态、用量分类与 `usage_known`、退避抖动上限、流式预检、限流窗口可配置与恢复（`docs/step5-review-fixes.md`、`../review_feedback_analysis.md`）
 
 ## 一、目标与现状
 
@@ -14,11 +15,11 @@
 | 项 | Python 版已落地能力 | Go 版需要对齐 |
 |---|---|---|
 | 两模型双协议 | 统一抽象层 + 适配器工厂，按 `model` 路由 | 协议差异止步于适配器，biz 不感知具体协议 |
-| 流式输出 | `stream=true` / SSE `content.delta`、`response.completed`，末尾带 usage 与 TTFT | 保持同一 SSE 事件格式与路径 `/v1/llm/stream` |
+| 流式输出 | `/v1/llm` 的 `stream=true` 与 `/v1/llm/stream` 均走 SSE（`content.delta`、`response.completed`），必须收到成功终态，末尾带 usage 明细与 TTFT | 保持同一 SSE 事件格式；统一入口按 `stream` 分派，别名保留 |
 | 结构化输出 | `response_schema` / `response_format` 兼容，`jsonschema.validate` 兜底 | 必须原生支持 `json_schema` + 网关层校验 |
 | 提示词版本管理 | 模板外置 `prompts/templates.json`，`${var}` 替换，`GET /v1/prompts` 查询 | 沿用同一份 JSON 模板样例 |
 | 可观测性 | `CallTrace` 含 token / 成本 / 延迟 / TTFT / 协议 / 模板版本；`/v1/metrics` 分类统计 | 对外接口与字段名保持一致 |
-| 韧性基础 | 统一错误码、3 次总尝试指数退避、按模型独立 60s 滑动窗口限流（429 + `Retry-After`） | 行为与错误体结构一致 |
+| 韧性基础 | 统一错误码、3 次总尝试指数退避（jitter 在上限内）、按模型独立滑动窗口限流（429 + `Retry-After`，窗口可配置） | 行为与错误体结构一致；窗口用 `llm.rate_window` 配置 |
 
 ### 模型与协议映射
 
@@ -31,8 +32,8 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/v1/llm` | 非流式调用，返回 `content` / `parsed` / `usage` / `attempts` 等 |
-| POST | `/v1/llm/stream` | SSE 流式，事件 `content.delta` / `response.completed` / `response.failed` |
+| POST | `/v1/llm` | 统一入口：默认非流式 JSON（`content` / `parsed` / `usage` / `attempts` 等）；`stream=true` 时同路径返回 SSE |
+| POST | `/v1/llm/stream` | SSE 兼容别名，事件 `content.delta` / `response.completed` / `response.failed` |
 | GET | `/v1/prompts` | 模板列表，支持 `?name=` / `?version=` 过滤，含变量列表 |
 | GET | `/v1/traces` | 调用审计记录（含 token、成本、延迟、TTFT、协议、模板版本） |
 | GET | `/v1/metrics` | 按模型 / 协议 / 模板 / 错误码分类统计 |
@@ -50,7 +51,7 @@
 
 | 坑 | 现状 | 处理方式 |
 |---|---|---|
-| 流式 SSE 不是 Kratos 默认格式 | Todo 示例的 `WatchTodos` 走 proto server-streaming，Kratos HTTP 传输输出的不是标准 `text/event-stream` 的 `data: {...}` 帧 | `/v1/llm/stream` 不走生成代码：在 `internal/server/http.go` 里用 `srv.Router()`（gorilla/mux 已是依赖）注册原生 handler，手写 `Content-Type: text/event-stream`、`data: ...\n\n` 与 `Flusher.Flush()`；非流式仍走 proto 生成 handler，两边共用 biz 用例 |
+| 流式 SSE 不是 Kratos 默认格式 | Todo 示例的 `WatchTodos` 走 proto server-streaming，Kratos HTTP 传输输出的不是标准 `text/event-stream` 的 `data: {...}` 帧 | `/v1/llm` 与 `/v1/llm/stream` 不走生成代码：在 `internal/server/sse.go` 用 `srv.Route("/").POST(...)` 注册原生 handler（`/v1/llm` 按 `stream` 分派 JSON / SSE），手写 `Content-Type: text/event-stream`、`data: ...\n\n` 与 `Flusher.Flush()`；`gateway.proto` 去掉 `CreateLLMResponse` 的 `google.api.http` 绑定，避免同路径重复注册导致先注册路由不可达（gorilla/mux first-match）；其它接口仍走生成 handler |
 | `configs/config.yaml` 超时 1 秒 | `server.http.timeout: 1s`、`grpc.timeout: 1s` | 流式与上游调用常超过 1 秒，会被 Kratos 中间件直接掐断。启动前调大或去掉，超时改由请求 `timeout_seconds` + `context.WithTimeout` 控制 |
 | 错误响应契约不兼容 | Kratos 默认错误体为 `{"code": 5, "reason": "...", "message": "..."}`；Python 版验收断言的是 `detail.code`，429 还要 `Retry-After` | 自定义 `http.ErrorEncoder` 输出 `{"detail":{"code","message"}}` 并附 `Retry-After`；错误码枚举放 `api/gateway/v1/error_reason.proto`，业务错误用 `errors.BadRequest` / `errors.TooManyRequests` 等携带 reason |
 | 契约还没定义 | `gateway.proto` 只有空 `LLMRequest` | 先定义 `LLMRequest` / `LLMResponse` / `Usage` / `CallTrace` / `PromptSelection` / `PromptTemplateView` 与对应 RPC，再 `make api` |
@@ -58,9 +59,9 @@
 ## 三、契约与配置细节
 
 - **字段名要对齐**：proto3 JSON 默认 camelCase 且零值省略；`response_schema`、`response_format`、`timeout_seconds` 等用 `json_name` 固定为 snake_case，否则同一份 curl / 验收脚本跑不通。`response_format` 的兼容拆包（`{"type":"json_schema","json_schema":{"schema":...}}`）放在 service 层 DTO→DO 转换里，不要用 oneof 改坏脚本输入格式。
-- **校验要自己写**：没有 Pydantic，`messages` 非空、`timeout_seconds` 0~120、`stream` 与 `response_schema` 互斥等规则在 service 层校验或引入 `protovalidate`；现有 `fieldbehavior.ValidateRequiredFields` 中间件只检查 `REQUIRED` 标记。
+- **校验要自己写**：没有 Pydantic，`messages` 非空、`timeout_seconds` 0~120 等规则在 service 层校验；`stream` 与 `response_schema` 互斥放在 `biz.Stream` 预检（两个流式入口统一 400 `unsupported_combination`）；现有 `fieldbehavior.ValidateRequiredFields` 中间件只检查 `REQUIRED` 标记。
 - **密钥与环境变量**：`configs/config.yaml` 支持 `${VAR:default}` 展开；`DEEPSEEK_API_KEY` 走环境变量，不写进 yaml（`AGENTS.md` 硬规定）。本地 `.env` 需 godotenv 或 shell export。
-- **配置块**：`internal/conf/conf.proto` 增加 LLM 配置块（base_url、pro/flash 上游模型 ID、RPM、重试次数与基数、模板文件路径），改完 `make config`；生成文件（`*.pb.go`、`wire_gen.go`）一律不手改，改完 `make all`。
+- **配置块**：`internal/conf/conf.proto` 增加 LLM 配置块（base_url、pro/flash 上游模型 ID、RPM、重试次数与基数、`rate_window` 限流滑动窗口、模板文件路径），改完 `make config`；生成文件（`*.pb.go`、`wire_gen.go`）一律不手改，改完 `make all`。
 - **别被 DB 拖住启动**：现有 `data.NewData` 启动即 `ent.Open` 连 MySQL 并 `auto_migrate`，没起数据库进程直接失败。网关不需要存储，把 `NewData` 从 `data.ProviderSet` 去掉或换成只持有 `*http.Client` 的轻量实现。
 - **Go 1.27 工具链**：脚手架原依赖 `grpc v1.81.1` + `x/net v0.54.0` 在 Go 1.27 下编译失败（`http2.TrailerPrefix` 未定义，`ent generate` 也因旧 `x/tools` 报错）。已升级到 `grpc v1.86.0`、`x/net v0.63.0`（`go.mod` 的 go 指令随之变为 1.26.0），`make all` 恢复可用。
 
@@ -98,6 +99,7 @@
 2. ✅ `biz` 声明 `LLMProvider` / `ProviderFactory` 接口、DO 与 `GatewayError`；`data` 实现两个协议适配器（异常归一化、SSE、usage、TTFT）并注册进 `NewProviderFactory`，单测与真实接口均验证通过。
 3. ✅ `biz` 编排限流 / 指数退避 / 模板 / metrics；`service` 加参数校验、错误码映射与自定义 `ErrorEncoder`；补齐 4 个非流式接口（见 `docs/step3-changes.md`）。
 4. ✅ 原生 SSE handler、gRPC 错误映射、验收脚本（对照 Python 版覆盖六大功能，另含限流 / 重试 / 流式失败用例）、更新 README（见 `docs/step4-changes.md`）。
+5. ✅ 评审反馈修复：统一入口分派、流式成功终态、用量明细与 `usage_known`、退避抖动上限、流式预检、限流窗口可配置与恢复断言（见 `docs/step5-review-fixes.md`）。
 
 ## 七、Go 版落地结果与验收
 
@@ -105,14 +107,15 @@
 
 | 方法 | 路径 | 状态 | 说明 |
 |---|---|---|---|
-| POST | `/v1/llm` | ✅ | 非流式调用；`stream=true` 会被拒绝并提示改用流式入口 |
-| POST | `/v1/llm/stream` | ✅ | 原生 SSE（Kratos 路由器直挂 handler，不走生成代码） |
+| POST | `/v1/llm` | ✅ | 统一入口（原生 handler）：默认非流式 JSON；`stream=true` 时返回 SSE |
+| POST | `/v1/llm/stream` | ✅ | SSE 兼容别名（同一原生 handler，`forceStream`） |
 | GET | `/v1/prompts` | ✅ | 返回 `{"prompts":[...]}`，支持 `?name=` / `?version=` |
 | GET | `/v1/traces` | ✅ | 返回 `{"traces":[...]}` |
 | GET | `/v1/metrics` | ✅ | `totals` / `by_model` / `by_protocol` / `by_prompt` / `by_error_code` |
 | gRPC | `GatewayService/StreamLLM` | ✅ | 与 HTTP SSE 共用 `service.StreamEvents`；错误走 gRPC 状态映射 |
+| gRPC | `GatewayService/CreateLLMResponse` | ✅ | 一元调用；`stream=true` 仍拒绝并提示改用 `StreamLLM`（SSE 分派只在 HTTP 层） |
 
-### SSE 帧格式（`POST /v1/llm/stream`）
+### SSE 帧格式（`POST /v1/llm` 且 `stream=true`，或别名 `POST /v1/llm/stream`）
 
 响应头：`Content-Type: text/event-stream; charset=utf-8`、`Cache-Control: no-cache`、`X-Accel-Buffering: no`；每帧 `data: <json>\n\n`，立即 `Flush`。
 
@@ -121,14 +124,15 @@ data: {"type":"content.delta","delta":"你好"}
 
 data: {"type":"content.delta","delta":"世界"}
 
-data: {"type":"response.completed","model":"deepseek-v4-pro","usage":{"input_tokens":87,"output_tokens":34},"first_token_latency_ms":1422}
+data: {"type":"response.completed","model":"deepseek-v4-pro","usage":{"input_tokens":87,"output_tokens":34,"cached_tokens":0,"reasoning_tokens":41,"cache_creation_tokens":0,"usage_known":true},"first_token_latency_ms":1422}
 
 ```
 
 - `content.delta`：仅 `type` + `delta`，与 Python 版一致。
-- `response.completed`：`type` + `model` + `usage` + `first_token_latency_ms`（上游无文本块时为 `null`）。
+- `response.completed`：`type` + `model` + `usage` + `first_token_latency_ms`（上游无文本块时为 `null`）。`usage` 含 `input_tokens` / `output_tokens` / `cached_tokens` / `reasoning_tokens` / `cache_creation_tokens` / `usage_known`；上游未报用量时 `usage_known=false`、计数为 0 占位。
 - `response.failed`：`type` + `code` + `error`（HTTP 线格式沿用 Python 的 `error` 键；gRPC 的 `LLMEvent` 用 `error_message` 字段承载同一消息）。
-- **首帧前出错**：响应头不落盘，按统一错误信封返回 HTTP 状态码 + `{"detail":{"code","message"}}`（例如未知模型 400、限流 429 + `Retry-After`、首块前上游失败 504/502），不会先 200 再发失败帧。
+- **成功终态**：Responses 必须收到 `response.completed`，Anthropic 必须收到 `message_stop`；上游提前 EOF 或 `response.incomplete` 归为 `upstream_stream_incomplete`（502，可重试）。首块前按退避重试，首块后不再重试、流内 `response.failed`；失败 trace 保留已收到的用量（`usage_known` 视是否收到用量事件而定）。
+- **首帧前出错**：响应头不落盘，按统一错误信封返回 HTTP 状态码 + `{"detail":{"code","message"}}`（例如未知模型 400、`stream` + schema 400 `unsupported_combination`、限流 429 + `Retry-After`、首块前上游失败/超时 504/502），不会先 200 再发失败帧。预检顺序：schema 组合 → 模型 → 限流 → 模板渲染 → 适配器。
 - **首帧后出错**：不再重试，发一帧 `response.failed` 后正常结束流；trace 记为失败。
 
 ### 运行
@@ -138,6 +142,8 @@ data: {"type":"response.completed","model":"deepseek-v4-pro","usage":{"input_tok
 go build -o bin/llm_gateway ./cmd/llm_gateway
 ./bin/llm_gateway -conf ./configs
 ```
+
+限流窗口在 `configs/config.yaml` 的 `llm.rate_window` 配置（默认 `60s`），退避基数为 `llm.retry_base_delay`（抖动限制在当次指数上限 `[cap/2, cap]` 内）。
 
 ### curl 示例
 
@@ -155,15 +161,21 @@ curl -s -X POST http://127.0.0.1:8000/v1/llm \
   -d '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"只说：你好"}]}'
 ```
 
-#### 2. 流式 SSE（`POST /v1/llm/stream`）
+#### 2. 流式 SSE（统一入口 `stream=true`，两版通用）
 
 ```bash
+# 统一入口 /v1/llm + stream=true 返回 SSE
+curl -N -X POST http://127.0.0.1:8000/v1/llm \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-v4-flash","stream":true,"messages":[{"role":"user","content":"只说：你好世界"}]}'
+
+# 兼容别名 /v1/llm/stream（等价）
 curl -N -X POST http://127.0.0.1:8000/v1/llm/stream \
   -H "Content-Type: application/json" \
   -d '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"只说：你好世界"}]}'
 ```
 
-末尾 `response.completed` 帧带 `usage` 与 `first_token_latency_ms`；帧格式见上一节。
+末尾 `response.completed` 帧带 `usage`（含明细与 `usage_known`）与 `first_token_latency_ms`；帧格式见上一节。
 
 #### 3. 结构化输出（`response_schema` / `response_format` 均可）
 
@@ -258,6 +270,11 @@ curl -s -i -X POST http://127.0.0.1:8000/v1/llm \
 curl -s -i -X POST http://127.0.0.1:8000/v1/llm/stream \
   -H "Content-Type: application/json" \
   -d '{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}'
+
+# stream=true + response_schema：统一入口与别名都返回 400 unsupported_combination
+curl -s -i -X POST http://127.0.0.1:8000/v1/llm \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-v4-pro","stream":true,"messages":[{"role":"user","content":"hi"}],"response_schema":{"type":"object"}}'
 ```
 
 限流验证需要一个低阈值实例（改临时配置里的 `rpm`，把 pro 调成 2，flash 不动；`.env` 由当前目录加载，所以仍在项目目录内启动）：
@@ -271,7 +288,8 @@ open("/tmp/llm-gateway-rpm2/config.yaml", "w").write(first)
 PY
 ./bin/llm_gateway -conf /tmp/llm-gateway-rpm2 &
 
-# pro 连发 3 次：200 / 200 / 429，429 带 Retry-After: 60
+# pro 连发 3 次：200 / 200 / 429，429 带 Retry-After（默认窗口 60s 时为 60；
+# 把临时配置里的 rate_window 改成 1s 可观察到 1 秒后恢复 200）
 for i in 1 2 3; do
   curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8000/v1/llm \
     -H "Content-Type: application/json" \
@@ -287,16 +305,16 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8000/v1/llm \
 ### 验收脚本
 
 ```bash
-# 只用 Python 3 标准库；25 项检查
-python3 scripts/verify.py                # 真实 DeepSeek 19 项 + 假上游韧性 6 项
-python3 scripts/verify.py --skip-real    # 无密钥时只跑假上游：限流 / 重试 / 流式失败
+# 只用 Python 3 标准库；32 项检查
+python3 scripts/verify.py                # 真实 DeepSeek 22 项 + 假上游韧性 10 项
+python3 scripts/verify.py --skip-real    # 无密钥时只跑假上游：限流 / 重试 / 流式失败 / 缺终态
 python3 scripts/verify.py --bin ./bin/llm_gateway   # 复用已编译二进制
 ```
 
 `scripts/verify.py` 为每个阶段生成临时配置、选择空闲端口启动独立网关进程，结束后回收：
 
-- **真实阶段**（需 `DEEPSEEK_API_KEY`，环境变量或 `.env`）：两模型调用、两模型 SSE + TTFT、结构化输出（两模型 × `response_schema` / `response_format`）、模板存储 / 过滤 / 4 次模板引用 / 缺变量、`/v1/traces` 与 `/v1/metrics` 分类统计、非流式与流式的错误契约。
-- **韧性阶段**：脚本内置假上游（实现 `/responses` 与 `/anthropic/v1/messages` 的 JSON 与 SSE 响应，提示词里带 `FAIL_TWICE_ONCE` / `FAIL_TWICE_STREAM` / `FAIL_AFTER_DELTA` 标记触发 503 或流内失败），验证按模型独立限流（`pro rpm=2` → 200/200/429 + `Retry-After`，flash 不受影响）、流式入口限流返回 429 JSON、指数退避 3 次总尝试（`attempts=3` 且耗时 ≥ `base*1.5`）、流式首块前重试、首块后流内 `response.failed`（不重试）、流式预检未知模型 400 JSON。
+- **真实阶段**（需 `DEEPSEEK_API_KEY`，环境变量或 `.env`）：两模型调用（断言 `usage_known=true` 与明细字段齐全）、两模型 SSE + TTFT、结构化输出（两模型 × `response_schema` / `response_format`）、模板存储 / 过滤 / 4 次模板引用 / 缺变量、`/v1/traces` 与 `/v1/metrics` 分类统计、错误契约（未知模型、`stream+schema` 两个入口 400、统一入口 `stream=true` 走 SSE）、流式预检（缺模板变量在别名入口与统一入口都返回 400 JSON）。
+- **韧性阶段**：脚本内置假上游（实现 `/responses` 与 `/anthropic/v1/messages` 的 JSON 与 SSE 响应，提示词里带 `FAIL_TWICE_ONCE` / `FAIL_TWICE_STREAM` / `FAIL_AFTER_DELTA` / `FAIL_ALWAYS` / `STREAM_EOF_AFTER_DELTA` / `STREAM_EOF_BEFORE_DELTA` 标记触发 503、流内失败或缺少成功终态），验证按模型独立限流（`pro rpm=2`、`rate_window=1s` → 200/200/429 + `Retry-After: 1`，flash 不受影响，窗口过期后恢复 200）、流式入口限流返回 429 JSON、指数退避 3 次总尝试（抖动在 `[cap/2, cap]` 内）、持续失败 trace 保留 `attempts=3` 与 `usage_known=false`、流式首块前重试、首块后流内 `response.failed`（不重试）、流式缺成功终态的三种情况（`response.incomplete` 流内失败 `usage_known=false`；缺 `message_stop` 流内失败保留已收 input/cache 用量；首块前缺终态重试 3 次后 502 JSON）、流式预检未知模型 400 JSON。
 
 ### 与 Python 版的已知差异（汇总）
 
@@ -304,9 +322,13 @@ python3 scripts/verify.py --bin ./bin/llm_gateway   # 复用已编译二进制
 |---|---|---|---|
 | `/v1/prompts`、`/v1/traces` 响应 | 裸数组 | `{"prompts":[...]}` / `{"traces":[...]}` | proto 响应必须是 message，验收脚本已按包装结构断言 |
 | trace 未赋值字符串 | `null` | `""` | proto3 字符串没有 null；聚合时归入 `unknown` / `none` |
-| `stream` + schema | `/v1/llm` 422 `invalid_request`；流式入口 400 `unsupported_combination` | 两个入口统一 400 `unsupported_combination` | 统一使用目录里为此场景定义的错误码 |
+| `stream` + schema | 两个入口统一 400 `unsupported_combination`（流式预检） | 两个入口统一 400 `unsupported_combination`（`biz.Stream` 预检） | 两版一致的统一错误码 |
 | 未知字段 | 422 `invalid_request` | 400 `invalid_request` | protojson `DiscardUnknown=false` |
-| 流式入口预检错误（限流、模板变量、首块前上游失败） | 多为 200 + `response.failed` 帧 | HTTP 状态码 + JSON 错误体 | 首帧前不落响应头，客户端可直接看状态码；`biz.Stream` 契约同此 |
+| 流式入口预检错误（限流、模板变量、首块前上游失败） | HTTP 状态码 + JSON 错误体（`prepare_stream` 前置） | HTTP 状态码 + JSON 错误体（`biz.Stream` 预检 + 首帧懒提交响应头） | 两版一致，不会先 200 再发失败帧 |
+| `stream=true` 打到 `/v1/llm` | 200 SSE（统一入口分派） | 200 SSE（原生 handler 分派） | 对齐题面要求，`/v1/llm/stream` 为兼容别名 |
+| 用量字段 | `input_tokens` / `output_tokens` / `cached_tokens` / `reasoning_tokens` / `cache_creation_tokens` / `usage_known` | 同左 | 口径一致；成本仍按 input/output 总价计算 |
+| 流式缺成功终态 / `response.incomplete` | `upstream_stream_incomplete`（502，可重试） | 同左 | 两版都检查 `response.completed` / `message_stop` |
+| 限流窗口配置 | `GATEWAY_RATE_WINDOW_SECONDS` | `llm.rate_window` | 默认 60 秒，验收脚本用 1 秒窗口验证恢复 |
 | `timeout_seconds` | httpx 逐次读超时 | 整次调用总超时（含读完整个流） | `context.WithTimeout` 贯穿上游请求与读流 |
 | `response.failed` 消息字段 | `error` | HTTP SSE 为 `error`，gRPC 为 `error_message` | HTTP 对齐 Python 线格式，gRPC 用 proto 字段 |
 | gRPC 错误 | 无 gRPC | `*biz.GatewayError` → gRPC 状态（400→`InvalidArgument`、429→`ResourceExhausted`、502/503→`Unavailable`、504→`DeadlineExceeded`），`ErrorInfo{reason=枚举名, metadata={code,retry_after}}` | Kratos v3 无 gRPC 错误编码器，用一元 / 流拦截器补齐；502 不委托 `ToGRPCCode`（它会落到 `Unknown`） |

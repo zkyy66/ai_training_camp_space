@@ -9,7 +9,11 @@ type MetricsBucket struct {
 	Failed                 int64
 	InputTokens            int64
 	OutputTokens           int64
+	CachedTokens           int64
+	ReasoningTokens        int64
+	CacheCreationTokens    int64
 	TotalTokens            int64
+	UnknownUsageCalls      int64
 	CostUSD                float64
 	AvgLatencyMs           *float64
 	AvgFirstTokenLatencyMs *float64
@@ -50,7 +54,13 @@ func (a *bucketAccumulator) add(trace CallTrace) {
 	}
 	b.InputTokens += trace.InputTokens
 	b.OutputTokens += trace.OutputTokens
+	b.CachedTokens += trace.CachedTokens
+	b.ReasoningTokens += trace.ReasoningTokens
+	b.CacheCreationTokens += trace.CacheCreationTokens
 	b.TotalTokens += trace.InputTokens + trace.OutputTokens
+	if !trace.UsageKnown {
+		b.UnknownUsageCalls++
+	}
 	b.CostUSD += trace.CostUSD
 	a.latencySum += trace.LatencyMs
 	if trace.FirstTokenLatencyMs != nil {

@@ -7,9 +7,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"llm_gateway/internal/biz"
 	"llm_gateway/internal/conf"
+
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 const streamRequestBody = `{"model":"deepseek-v4-pro","messages":[{"role":"user","content":"只说：你好"}]}`
@@ -58,7 +61,12 @@ func TestGatewaySSEStreamSuccess(t *testing.T) {
 				return nil, err
 			}
 			return &biz.StreamResult{
-				Usage:               biz.Usage{InputTokens: 12, OutputTokens: 6},
+				Usage: biz.Usage{
+					InputTokens:     12,
+					OutputTokens:    6,
+					CachedTokens:    3,
+					ReasoningTokens: 2,
+				},
 				FirstTokenLatencyMs: &ttft,
 			}, nil
 		},
@@ -110,6 +118,10 @@ func TestGatewaySSEStreamSuccess(t *testing.T) {
 	if !ok || usage["input_tokens"] != float64(12) || usage["output_tokens"] != float64(6) {
 		t.Errorf("usage = %v", completed["usage"])
 	}
+	if usage["cached_tokens"] != float64(3) || usage["reasoning_tokens"] != float64(2) ||
+		usage["cache_creation_tokens"] != float64(0) || usage["usage_known"] != true {
+		t.Errorf("usage details = %v, want cached=3 reasoning=2 cache_creation=0 usage_known=true", usage)
+	}
 
 	// The streaming call is audited like a non-streaming one, with TTFT.
 	tracesRec := doRequest(t, srv, http.MethodGet, "/v1/traces", "")
@@ -126,6 +138,10 @@ func TestGatewaySSEStreamSuccess(t *testing.T) {
 	}
 	if trace["input_tokens"] != float64(12) || trace["output_tokens"] != float64(6) {
 		t.Errorf("trace tokens = %v", trace)
+	}
+	if trace["cached_tokens"] != float64(3) || trace["reasoning_tokens"] != float64(2) ||
+		trace["cache_creation_tokens"] != float64(0) || trace["usage_known"] != true {
+		t.Errorf("trace usage details = %v", trace)
 	}
 }
 
@@ -299,5 +315,135 @@ func TestGatewaySSEIsPostOnly(t *testing.T) {
 		if rec.Code != http.StatusNotFound && rec.Code != http.StatusMethodNotAllowed {
 			t.Fatalf("%s status = %d, body = %s", method, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+// TestGatewayHTTPUnifiedStreamFlag covers the unified entry point: POST /v1/llm
+// dispatches to SSE when stream=true and to the JSON unary response otherwise.
+func TestGatewayHTTPUnifiedStreamFlag(t *testing.T) {
+	provider := &httpTestProvider{
+		streamFn: func(_ context.Context, _ *biz.CompletionRequest, onDelta func(string) error) (*biz.StreamResult, error) {
+			if err := onDelta("你好"); err != nil {
+				return nil, err
+			}
+			return &biz.StreamResult{Usage: biz.Usage{InputTokens: 5, OutputTokens: 2}}, nil
+		},
+	}
+	srv := newTestHTTPServer(t, provider, nil)
+
+	rec := doRequest(t, srv, http.MethodPost, "/v1/llm",
+		`{"model":"deepseek-v4-pro","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Errorf("content-type = %q, want text/event-stream", ct)
+	}
+	frames := parseSSEFrames(t, rec.Body.String())
+	if len(frames) != 2 || frames[0]["type"] != "content.delta" || frames[1]["type"] != "response.completed" {
+		t.Fatalf("frames = %v", frames)
+	}
+	if provider.StreamCalls() != 1 {
+		t.Errorf("stream calls = %d, want 1", provider.StreamCalls())
+	}
+}
+
+func TestGatewayHTTPStreamSchemaRejectedOnBothRoutes(t *testing.T) {
+	srv := newTestHTTPServer(t, &httpTestProvider{}, nil)
+	cases := []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "unified entry with stream=true",
+			path: "/v1/llm",
+			body: `{"model":"deepseek-v4-pro","stream":true,"messages":[{"role":"user","content":"hi"}],"response_schema":{"type":"object"}}`,
+		},
+		{
+			name: "alias without stream flag",
+			path: "/v1/llm/stream",
+			body: `{"model":"deepseek-v4-pro","messages":[{"role":"user","content":"hi"}],"response_schema":{"type":"object"}}`,
+		},
+		{
+			name: "alias with response_format alias",
+			path: "/v1/llm/stream",
+			body: `{"model":"deepseek-v4-pro","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"object"}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doRequest(t, srv, http.MethodPost, tc.path, tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+			}
+			if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+				t.Errorf("content-type = %q, want JSON preflight error", ct)
+			}
+			if code := errorCode(t, decodeJSON(t, rec)); code != "unsupported_combination" {
+				t.Errorf("code = %q", code)
+			}
+		})
+	}
+}
+
+func TestGatewaySSEUnknownUsageIsReported(t *testing.T) {
+	provider := &httpTestProvider{
+		streamFn: func(_ context.Context, _ *biz.CompletionRequest, onDelta func(string) error) (*biz.StreamResult, error) {
+			if err := onDelta("ok"); err != nil {
+				return nil, err
+			}
+			return &biz.StreamResult{Usage: biz.UnknownUsage()}, nil
+		},
+	}
+	srv := newTestHTTPServer(t, provider, nil)
+	rec := doRequest(t, srv, http.MethodPost, "/v1/llm/stream", streamRequestBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	frames := parseSSEFrames(t, rec.Body.String())
+	usage, ok := frames[len(frames)-1]["usage"].(map[string]any)
+	if !ok || usage["usage_known"] != false {
+		t.Fatalf("completed usage = %v, want usage_known=false", frames[len(frames)-1]["usage"])
+	}
+	trace := decodeJSON(t, doRequest(t, srv, http.MethodGet, "/v1/traces", ""))["traces"].([]any)[0].(map[string]any)
+	if trace["usage_known"] != false {
+		t.Errorf("trace usage_known = %v, want false", trace["usage_known"])
+	}
+	metrics := decodeJSON(t, doRequest(t, srv, http.MethodGet, "/v1/metrics", ""))
+	totals := metrics["totals"].(map[string]any)
+	if totals["unknown_usage_calls"] != float64(1) {
+		t.Errorf("unknown_usage_calls = %v, want 1", totals["unknown_usage_calls"])
+	}
+}
+
+// TestGatewayHTTPRateLimitWindowConfigurableAndRecovers sets a short
+// llm.rate_window, checks the 429 Retry-After and that the quota recovers once
+// the configured window has passed.
+func TestGatewayHTTPRateLimitWindowConfigurableAndRecovers(t *testing.T) {
+	provider := &httpTestProvider{
+		completeFn: func(context.Context, *biz.CompletionRequest) (*biz.Completion, error) {
+			return &biz.Completion{Content: "ok", Usage: biz.Usage{InputTokens: 1, OutputTokens: 1}}, nil
+		},
+	}
+	srv := newTestHTTPServer(t, provider, func(cfg *conf.LLM) {
+		cfg.Models[0].Rpm = 1
+		cfg.RateWindow = durationpb.New(80 * time.Millisecond)
+	})
+	body := `{"model":"deepseek-v4-pro","messages":[{"role":"user","content":"hi"}]}`
+	if rec := doRequest(t, srv, http.MethodPost, "/v1/llm", body); rec.Code != http.StatusOK {
+		t.Fatalf("first call status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	limited := doRequest(t, srv, http.MethodPost, "/v1/llm", body)
+	if limited.Code != http.StatusTooManyRequests {
+		t.Fatalf("second call status = %d, body = %s", limited.Code, limited.Body.String())
+	}
+	retryAfter, err := strconv.Atoi(limited.Header().Get("Retry-After"))
+	if err != nil || retryAfter != 1 {
+		t.Errorf("Retry-After = %q, want 1 for an 80ms window", limited.Header().Get("Retry-After"))
+	}
+	time.Sleep(120 * time.Millisecond)
+	if rec := doRequest(t, srv, http.MethodPost, "/v1/llm", body); rec.Code != http.StatusOK {
+		t.Fatalf("call after window status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 }

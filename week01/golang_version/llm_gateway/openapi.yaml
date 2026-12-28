@@ -6,25 +6,6 @@ info:
     title: ""
     version: 0.0.1
 paths:
-    /v1/llm:
-        post:
-            tags:
-                - GatewayService
-            description: CreateLLMResponse performs a non-streaming LLM call.
-            operationId: GatewayService_CreateLLMResponse
-            requestBody:
-                content:
-                    application/json:
-                        schema:
-                            $ref: '#/components/schemas/gateway.v1.LLMRequest'
-                required: true
-            responses:
-                "200":
-                    description: OK
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/gateway.v1.LLMResponse'
     /v1/metrics:
         get:
             tags:
@@ -331,6 +312,14 @@ components:
                     description: success or failed.
                 error_code:
                     type: string
+                cached_tokens:
+                    type: string
+                reasoning_tokens:
+                    type: string
+                cache_creation_tokens:
+                    type: string
+                usage_known:
+                    type: boolean
             description: CallTrace is one audit record per gateway call.
         gateway.v1.CallTraceSet:
             type: object
@@ -340,66 +329,6 @@ components:
                     items:
                         $ref: '#/components/schemas/gateway.v1.CallTrace'
             description: CallTraceSet is the response of ListTraces.
-        gateway.v1.LLMRequest:
-            type: object
-            properties:
-                model:
-                    type: string
-                messages:
-                    type: array
-                    items:
-                        $ref: '#/components/schemas/gateway.v1.PromptMessage'
-                stream:
-                    type: boolean
-                response_schema:
-                    type: object
-                    description: Optional structured output JSON Schema.
-                response_format:
-                    type: object
-                    description: Alias of response_schema, for callers using the OpenAI-style field name.
-                timeout_seconds:
-                    type: number
-                    description: Per-request upstream timeout in seconds. Unset means 30.
-                    format: double
-                prompt:
-                    allOf:
-                        - $ref: '#/components/schemas/gateway.v1.PromptSelection'
-                    description: Optional prompt template reference.
-            description: |-
-                LLMRequest is the shared request for /v1/llm and /v1/llm/stream.
-
-                 Validation rules (enforced at the service boundary):
-                   - model must be a configured gateway model name.
-                   - messages must contain 1..100 entries; role must be system/user/assistant,
-                     content must be 1..10000 characters.
-                   - timeout_seconds, when set, must be in (0, 120]; defaults to 30.
-                   - stream and response_schema / response_format are mutually exclusive.
-                   - response_format is accepted as an alias of response_schema. A wrapper
-                     {"type":"json_schema","json_schema":{"schema":...}} is unwrapped to its
-                     inner schema.
-        gateway.v1.LLMResponse:
-            type: object
-            properties:
-                request_id:
-                    type: string
-                model:
-                    type: string
-                    description: Gateway model name that served the request.
-                content:
-                    type: string
-                parsed:
-                    allOf:
-                        - $ref: '#/components/schemas/google.protobuf.Value'
-                    description: Parsed JSON when structured output was requested and validated.
-                usage:
-                    $ref: '#/components/schemas/gateway.v1.Usage'
-                latency_ms:
-                    type: string
-                attempts:
-                    type: integer
-                    description: Total attempts made, including the first one.
-                    format: int32
-            description: LLMResponse is the reply of a non-streaming LLM call.
         gateway.v1.MetricsBucket:
             type: object
             properties:
@@ -429,6 +358,15 @@ components:
                     additionalProperties:
                         type: string
                     description: Failed call counts keyed by error code.
+                cached_tokens:
+                    type: string
+                reasoning_tokens:
+                    type: string
+                cache_creation_tokens:
+                    type: string
+                unknown_usage_calls:
+                    type: string
+                    description: Calls whose upstream did not report usage (usage_known=false).
             description: MetricsBucket is one aggregation bucket.
         gateway.v1.MetricsSummary:
             type: object
@@ -452,30 +390,6 @@ components:
                     additionalProperties:
                         type: string
             description: MetricsSummary is the response of GetMetrics.
-        gateway.v1.PromptMessage:
-            type: object
-            properties:
-                role:
-                    type: string
-                    description: One of system, user, assistant.
-                content:
-                    type: string
-                    description: Message text, 1..10000 characters.
-            description: PromptMessage is one message in the conversation input.
-        gateway.v1.PromptSelection:
-            type: object
-            properties:
-                name:
-                    type: string
-                version:
-                    type: string
-                variables:
-                    type: object
-                    additionalProperties:
-                        type: string
-            description: |-
-                PromptSelection references a stored prompt template by name and version and
-                 supplies the variables used to render ${var} placeholders.
         gateway.v1.PromptTemplateView:
             type: object
             properties:
@@ -499,16 +413,6 @@ components:
                     items:
                         $ref: '#/components/schemas/gateway.v1.PromptTemplateView'
             description: PromptTemplateViewSet is the response of ListPrompts.
-        gateway.v1.Usage:
-            type: object
-            properties:
-                input_tokens:
-                    type: string
-                output_tokens:
-                    type: string
-            description: Usage is the token consumption reported by the upstream provider.
-        google.protobuf.Value:
-            description: Represents a dynamically typed value which can be either null, a number, a string, a boolean, a recursive struct value, or a list of values.
         todo.v1.SyncTodoRequest:
             type: object
             properties:
@@ -599,10 +503,11 @@ tags:
       description: |-
         GatewayService exposes the LLM gateway contract.
 
-         HTTP routes are generated for the unary RPCs. `/v1/llm/stream` is served by
-         a native SSE handler registered in internal/server (Kratos' generated SSE
-         framing is not the `data: {...}` frame the contract requires); StreamLLM is
-         kept here for the gRPC transport.
+         HTTP routes are generated for the unary list RPCs. Both `POST /v1/llm` and
+         `POST /v1/llm/stream` are served by native handlers registered in
+         internal/server: `/v1/llm` dispatches on the `stream` field (JSON for false,
+         SSE for true) and `/v1/llm/stream` is a compatibility alias that always
+         streams. StreamLLM is kept here for the gRPC transport.
     - name: TodoService
       description: |-
         TodoService provides a simple CRUD example for managing todo items.

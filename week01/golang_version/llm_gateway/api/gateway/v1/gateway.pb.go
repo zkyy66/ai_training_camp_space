@@ -142,6 +142,7 @@ func (x *PromptSelection) GetVariables() map[string]string {
 }
 
 // LLMRequest is the shared request for /v1/llm and /v1/llm/stream.
+// On POST /v1/llm, stream=true switches the response to SSE on the same path.
 //
 // Validation rules (enforced at the service boundary):
 //   - model must be a configured gateway model name.
@@ -249,10 +250,22 @@ func (x *LLMRequest) GetPrompt() *PromptSelection {
 }
 
 // Usage is the token consumption reported by the upstream provider.
+// cached_tokens / reasoning_tokens / cache_creation_tokens are subsets of
+// input/output reported by the protocols (cost still uses input/output only).
 type Usage struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	InputTokens   int64                  `protobuf:"varint,1,opt,name=input_tokens,proto3" json:"input_tokens,omitempty"`
-	OutputTokens  int64                  `protobuf:"varint,2,opt,name=output_tokens,proto3" json:"output_tokens,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	InputTokens  int64                  `protobuf:"varint,1,opt,name=input_tokens,proto3" json:"input_tokens,omitempty"`
+	OutputTokens int64                  `protobuf:"varint,2,opt,name=output_tokens,proto3" json:"output_tokens,omitempty"`
+	// Responses: input_tokens_details.cached_tokens; Anthropic: cache_read_input_tokens.
+	CachedTokens int64 `protobuf:"varint,3,opt,name=cached_tokens,proto3" json:"cached_tokens,omitempty"`
+	// Responses: output_tokens_details.reasoning_tokens.
+	ReasoningTokens int64 `protobuf:"varint,4,opt,name=reasoning_tokens,proto3" json:"reasoning_tokens,omitempty"`
+	// Anthropic: cache_creation_input_tokens.
+	CacheCreationTokens int64 `protobuf:"varint,5,opt,name=cache_creation_tokens,proto3" json:"cache_creation_tokens,omitempty"`
+	// False when the upstream did not report usage at all (counters are zero
+	// placeholders, not a reported zero). Partial stream failures keep true with
+	// the fields the upstream had already reported.
+	UsageKnown    bool `protobuf:"varint,6,opt,name=usage_known,proto3" json:"usage_known,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -299,6 +312,34 @@ func (x *Usage) GetOutputTokens() int64 {
 		return x.OutputTokens
 	}
 	return 0
+}
+
+func (x *Usage) GetCachedTokens() int64 {
+	if x != nil {
+		return x.CachedTokens
+	}
+	return 0
+}
+
+func (x *Usage) GetReasoningTokens() int64 {
+	if x != nil {
+		return x.ReasoningTokens
+	}
+	return 0
+}
+
+func (x *Usage) GetCacheCreationTokens() int64 {
+	if x != nil {
+		return x.CacheCreationTokens
+	}
+	return 0
+}
+
+func (x *Usage) GetUsageKnown() bool {
+	if x != nil {
+		return x.UsageKnown
+	}
+	return false
 }
 
 // LLMResponse is the reply of a non-streaming LLM call.
@@ -514,10 +555,14 @@ type CallTrace struct {
 	Protocol            string                 `protobuf:"bytes,12,opt,name=protocol,proto3" json:"protocol,omitempty"`
 	Attempts            int32                  `protobuf:"varint,13,opt,name=attempts,proto3" json:"attempts,omitempty"`
 	// success or failed.
-	Status        string `protobuf:"bytes,14,opt,name=status,proto3" json:"status,omitempty"`
-	ErrorCode     string `protobuf:"bytes,15,opt,name=error_code,proto3" json:"error_code,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Status              string `protobuf:"bytes,14,opt,name=status,proto3" json:"status,omitempty"`
+	ErrorCode           string `protobuf:"bytes,15,opt,name=error_code,proto3" json:"error_code,omitempty"`
+	CachedTokens        int64  `protobuf:"varint,16,opt,name=cached_tokens,proto3" json:"cached_tokens,omitempty"`
+	ReasoningTokens     int64  `protobuf:"varint,17,opt,name=reasoning_tokens,proto3" json:"reasoning_tokens,omitempty"`
+	CacheCreationTokens int64  `protobuf:"varint,18,opt,name=cache_creation_tokens,proto3" json:"cache_creation_tokens,omitempty"`
+	UsageKnown          bool   `protobuf:"varint,19,opt,name=usage_known,proto3" json:"usage_known,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *CallTrace) Reset() {
@@ -653,6 +698,34 @@ func (x *CallTrace) GetErrorCode() string {
 		return x.ErrorCode
 	}
 	return ""
+}
+
+func (x *CallTrace) GetCachedTokens() int64 {
+	if x != nil {
+		return x.CachedTokens
+	}
+	return 0
+}
+
+func (x *CallTrace) GetReasoningTokens() int64 {
+	if x != nil {
+		return x.ReasoningTokens
+	}
+	return 0
+}
+
+func (x *CallTrace) GetCacheCreationTokens() int64 {
+	if x != nil {
+		return x.CacheCreationTokens
+	}
+	return 0
+}
+
+func (x *CallTrace) GetUsageKnown() bool {
+	if x != nil {
+		return x.UsageKnown
+	}
+	return false
 }
 
 // CallTraceSet is the response of ListTraces.
@@ -920,9 +993,14 @@ type MetricsBucket struct {
 	AvgLatencyMs           *float64               `protobuf:"fixed64,8,opt,name=avg_latency_ms,proto3,oneof" json:"avg_latency_ms,omitempty"`
 	AvgFirstTokenLatencyMs *float64               `protobuf:"fixed64,9,opt,name=avg_first_token_latency_ms,proto3,oneof" json:"avg_first_token_latency_ms,omitempty"`
 	// Failed call counts keyed by error code.
-	Errors        map[string]int64 `protobuf:"bytes,10,rep,name=errors,proto3" json:"errors,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Errors              map[string]int64 `protobuf:"bytes,10,rep,name=errors,proto3" json:"errors,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
+	CachedTokens        int64            `protobuf:"varint,11,opt,name=cached_tokens,proto3" json:"cached_tokens,omitempty"`
+	ReasoningTokens     int64            `protobuf:"varint,12,opt,name=reasoning_tokens,proto3" json:"reasoning_tokens,omitempty"`
+	CacheCreationTokens int64            `protobuf:"varint,13,opt,name=cache_creation_tokens,proto3" json:"cache_creation_tokens,omitempty"`
+	// Calls whose upstream did not report usage (usage_known=false).
+	UnknownUsageCalls int64 `protobuf:"varint,14,opt,name=unknown_usage_calls,proto3" json:"unknown_usage_calls,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *MetricsBucket) Reset() {
@@ -1023,6 +1101,34 @@ func (x *MetricsBucket) GetErrors() map[string]int64 {
 		return x.Errors
 	}
 	return nil
+}
+
+func (x *MetricsBucket) GetCachedTokens() int64 {
+	if x != nil {
+		return x.CachedTokens
+	}
+	return 0
+}
+
+func (x *MetricsBucket) GetReasoningTokens() int64 {
+	if x != nil {
+		return x.ReasoningTokens
+	}
+	return 0
+}
+
+func (x *MetricsBucket) GetCacheCreationTokens() int64 {
+	if x != nil {
+		return x.CacheCreationTokens
+	}
+	return 0
+}
+
+func (x *MetricsBucket) GetUnknownUsageCalls() int64 {
+	if x != nil {
+		return x.UnknownUsageCalls
+	}
+	return 0
 }
 
 // MetricsSummary is the response of GetMetrics.
@@ -1164,10 +1270,14 @@ const file_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x0fresponse_format\x18\x05 \x01(\v2\x17.google.protobuf.StructR\x0fresponse_format\x12-\n" +
 	"\x0ftimeout_seconds\x18\x06 \x01(\x01H\x00R\x0ftimeout_seconds\x88\x01\x01\x123\n" +
 	"\x06prompt\x18\a \x01(\v2\x1b.gateway.v1.PromptSelectionR\x06promptB\x12\n" +
-	"\x10_timeout_seconds\"Q\n" +
+	"\x10_timeout_seconds\"\xfb\x01\n" +
 	"\x05Usage\x12\"\n" +
 	"\finput_tokens\x18\x01 \x01(\x03R\finput_tokens\x12$\n" +
-	"\routput_tokens\x18\x02 \x01(\x03R\routput_tokens\"\xf2\x01\n" +
+	"\routput_tokens\x18\x02 \x01(\x03R\routput_tokens\x12$\n" +
+	"\rcached_tokens\x18\x03 \x01(\x03R\rcached_tokens\x12*\n" +
+	"\x10reasoning_tokens\x18\x04 \x01(\x03R\x10reasoning_tokens\x124\n" +
+	"\x15cache_creation_tokens\x18\x05 \x01(\x03R\x15cache_creation_tokens\x12 \n" +
+	"\vusage_known\x18\x06 \x01(\bR\vusage_known\"\xf2\x01\n" +
 	"\vLLMResponse\x12\x1e\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\n" +
@@ -1188,7 +1298,7 @@ const file_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x16first_token_latency_ms\x18\x05 \x01(\x03H\x00R\x16first_token_latency_ms\x88\x01\x01\x12\x12\n" +
 	"\x04code\x18\x06 \x01(\tR\x04code\x12$\n" +
 	"\rerror_message\x18\a \x01(\tR\rerror_messageB\x19\n" +
-	"\x17_first_token_latency_ms\"\xcb\x04\n" +
+	"\x17_first_token_latency_ms\"\xf5\x05\n" +
 	"\tCallTrace\x12\x1e\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\n" +
@@ -1211,7 +1321,11 @@ const file_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x06status\x18\x0e \x01(\tR\x06status\x12\x1e\n" +
 	"\n" +
 	"error_code\x18\x0f \x01(\tR\n" +
-	"error_codeB\x19\n" +
+	"error_code\x12$\n" +
+	"\rcached_tokens\x18\x10 \x01(\x03R\rcached_tokens\x12*\n" +
+	"\x10reasoning_tokens\x18\x11 \x01(\x03R\x10reasoning_tokens\x124\n" +
+	"\x15cache_creation_tokens\x18\x12 \x01(\x03R\x15cache_creation_tokens\x12 \n" +
+	"\vusage_known\x18\x13 \x01(\bR\vusage_knownB\x19\n" +
 	"\x17_first_token_latency_ms\"=\n" +
 	"\fCallTraceSet\x12-\n" +
 	"\x06traces\x18\x01 \x03(\v2\x15.gateway.v1.CallTraceR\x06traces\"\x13\n" +
@@ -1228,7 +1342,7 @@ const file_gateway_v1_gateway_proto_rawDesc = "" +
 	"\aversion\x18\x02 \x01(\tH\x01R\aversion\x88\x01\x01B\a\n" +
 	"\x05_nameB\n" +
 	"\n" +
-	"\b_version\"\xff\x03\n" +
+	"\b_version\"\xb9\x05\n" +
 	"\rMetricsBucket\x12\x14\n" +
 	"\x05calls\x18\x01 \x01(\x03R\x05calls\x12\x18\n" +
 	"\asuccess\x18\x02 \x01(\x03R\asuccess\x12\x16\n" +
@@ -1240,7 +1354,11 @@ const file_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x0eavg_latency_ms\x18\b \x01(\x01H\x00R\x0eavg_latency_ms\x88\x01\x01\x12C\n" +
 	"\x1aavg_first_token_latency_ms\x18\t \x01(\x01H\x01R\x1aavg_first_token_latency_ms\x88\x01\x01\x12=\n" +
 	"\x06errors\x18\n" +
-	" \x03(\v2%.gateway.v1.MetricsBucket.ErrorsEntryR\x06errors\x1a9\n" +
+	" \x03(\v2%.gateway.v1.MetricsBucket.ErrorsEntryR\x06errors\x12$\n" +
+	"\rcached_tokens\x18\v \x01(\x03R\rcached_tokens\x12*\n" +
+	"\x10reasoning_tokens\x18\f \x01(\x03R\x10reasoning_tokens\x124\n" +
+	"\x15cache_creation_tokens\x18\r \x01(\x03R\x15cache_creation_tokens\x120\n" +
+	"\x13unknown_usage_calls\x18\x0e \x01(\x03R\x13unknown_usage_calls\x1a9\n" +
 	"\vErrorsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01B\x11\n" +
@@ -1264,9 +1382,9 @@ const file_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x10ByErrorCodeEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\"\x13\n" +
-	"\x11GetMetricsRequest2\xc7\x03\n" +
-	"\x0eGatewayService\x12X\n" +
-	"\x11CreateLLMResponse\x12\x16.gateway.v1.LLMRequest\x1a\x17.gateway.v1.LLMResponse\"\x12\x82\xd3\xe4\x93\x02\f:\x01*\"\a/v1/llm\x12;\n" +
+	"\x11GetMetricsRequest2\xb3\x03\n" +
+	"\x0eGatewayService\x12D\n" +
+	"\x11CreateLLMResponse\x12\x16.gateway.v1.LLMRequest\x1a\x17.gateway.v1.LLMResponse\x12;\n" +
 	"\tStreamLLM\x12\x16.gateway.v1.LLMRequest\x1a\x14.gateway.v1.LLMEvent0\x01\x12e\n" +
 	"\vListPrompts\x12\x1e.gateway.v1.ListPromptsRequest\x1a!.gateway.v1.PromptTemplateViewSet\"\x13\x82\xd3\xe4\x93\x02\r\x12\v/v1/prompts\x12Y\n" +
 	"\n" +

@@ -260,7 +260,7 @@ func TestOpenAIResponsesStream(t *testing.T) {
 			`{"type":"response.reasoning_text.delta","delta":"思考"}`,
 			`{"type":"response.output_text.delta","delta":"你好"}`,
 			`{"type":"response.output_text.delta","delta":"世界"}`,
-			`{"type":"response.completed","response":{"usage":{"input_tokens":9,"output_tokens":3}}}`,
+			`{"type":"response.completed","response":{"usage":{"input_tokens":9,"output_tokens":3,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":2}}}}`,
 		}
 		for _, event := range events {
 			fmt.Fprintf(w, "event: message\ndata: %s\n\n", event)
@@ -291,6 +291,9 @@ func TestOpenAIResponsesStream(t *testing.T) {
 	if result.Usage.InputTokens != 9 || result.Usage.OutputTokens != 3 {
 		t.Errorf("usage = %+v", result.Usage)
 	}
+	if result.Usage.CachedTokens != 4 || result.Usage.ReasoningTokens != 2 || !result.Usage.Known() {
+		t.Errorf("usage details = %+v, want cached=4 reasoning=2 known", result.Usage)
+	}
 	if result.FirstTokenLatencyMs == nil || *result.FirstTokenLatencyMs < 0 {
 		t.Errorf("first token latency = %v", result.FirstTokenLatencyMs)
 	}
@@ -304,7 +307,7 @@ func TestAnthropicMessagesStream(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher := w.(http.Flusher)
 		events := []string{
-			`{"type":"message_start","message":{"usage":{"input_tokens":11}}}`,
+			`{"type":"message_start","message":{"usage":{"input_tokens":11,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}}`,
 			`{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"想"}}`,
 			`{"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}`,
 			`{"type":"content_block_delta","delta":{"type":"text_delta","text":"世界"}}`,
@@ -339,6 +342,9 @@ func TestAnthropicMessagesStream(t *testing.T) {
 	}
 	if result.Usage.InputTokens != 11 || result.Usage.OutputTokens != 4 {
 		t.Errorf("usage = %+v", result.Usage)
+	}
+	if result.Usage.CachedTokens != 3 || result.Usage.CacheCreationTokens != 2 || !result.Usage.Known() {
+		t.Errorf("usage details = %+v, want cached=3 cache_creation=2 known", result.Usage)
 	}
 	if result.FirstTokenLatencyMs == nil || *result.FirstTokenLatencyMs < 0 {
 		t.Errorf("first token latency = %v", result.FirstTokenLatencyMs)
@@ -504,4 +510,188 @@ func TestProviderFactoryRoutesByProtocol(t *testing.T) {
 	// the type is only a string, so an unknown value must fail cleanly.
 	_, err = factory.ForProtocol("grpc_unknown")
 	requireGatewayError(t, err, v1.ErrorReason_ADAPTER_NOT_REGISTERED, 503, false)
+}
+
+// streamWithEvents serves the given SSE payloads from a fake upstream and runs
+// adapter.Stream against it, returning the collected deltas and result.
+func streamWithEvents(
+	t *testing.T,
+	adapter biz.LLMProvider,
+	baseURL string,
+	events []string,
+) ([]string, *biz.StreamResult, error) {
+	t.Helper()
+	var deltas []string
+	result, err := adapter.Stream(context.Background(), &biz.CompletionRequest{
+		Config:   testModel(baseURL, adapter.Protocol()),
+		Messages: []biz.PromptMessage{{Role: "user", Content: "hi"}},
+		Timeout:  time.Second,
+	}, func(delta string) error {
+		deltas = append(deltas, delta)
+		return nil
+	})
+	return deltas, result, err
+}
+
+// TestAdaptersStreamRequireSuccessTerminal covers the review requirement that
+// EOF without the protocol's success terminal, or an explicit incomplete event,
+// is an upstream_stream_incomplete failure rather than a silent success, while
+// keeping any usage observed before the failure.
+func TestAdaptersStreamRequireSuccessTerminal(t *testing.T) {
+	t.Setenv(testKeyEnv, "test-key")
+
+	t.Run("openai EOF without response.completed", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, `data: {"type":"response.output_text.delta","delta":"partial"}`+"\n\n")
+		}))
+		defer server.Close()
+
+		deltas, result, err := streamWithEvents(t, NewOpenAIResponsesAdapter(server.Client()), server.URL, nil)
+		requireGatewayError(t, err, v1.ErrorReason_UPSTREAM_STREAM_INCOMPLETE, 502, true)
+		if strings.Join(deltas, "") != "partial" {
+			t.Errorf("deltas = %v", deltas)
+		}
+		if result == nil {
+			t.Fatal("result = nil, want non-nil with observed usage")
+		}
+		if result.Usage.Known() || result.FirstTokenLatencyMs == nil {
+			t.Errorf("result = %+v, want unknown usage and recorded ttft", result)
+		}
+	})
+
+	t.Run("openai response.incomplete", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, `data: {"type":"response.output_text.delta","delta":"cut"}`+"\n\n")
+			fmt.Fprint(w, `data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}`+"\n\n")
+		}))
+		defer server.Close()
+
+		_, result, err := streamWithEvents(t, NewOpenAIResponsesAdapter(server.Client()), server.URL, nil)
+		gatewayErr := requireGatewayError(t, err, v1.ErrorReason_UPSTREAM_STREAM_INCOMPLETE, 502, true)
+		if !strings.Contains(gatewayErr.Message, "max_output_tokens") {
+			t.Errorf("message = %q, want incomplete reason", gatewayErr.Message)
+		}
+		if result == nil || result.Usage.Known() {
+			t.Errorf("result = %+v, want unknown usage", result)
+		}
+	})
+
+	t.Run("anthropic EOF without message_stop keeps partial usage", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, `data: {"type":"message_start","message":{"usage":{"input_tokens":11,"cache_read_input_tokens":3}}}`+"\n\n")
+			fmt.Fprint(w, `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}`+"\n\n")
+		}))
+		defer server.Close()
+
+		_, result, err := streamWithEvents(t, NewAnthropicMessagesAdapter(server.Client()), server.URL, nil)
+		requireGatewayError(t, err, v1.ErrorReason_UPSTREAM_STREAM_INCOMPLETE, 502, true)
+		if result == nil {
+			t.Fatal("result = nil, want non-nil with observed usage")
+		}
+		if result.Usage.InputTokens != 11 || result.Usage.CachedTokens != 3 || !result.Usage.Known() {
+			t.Errorf("result usage = %+v, want partial 11 input / 3 cached known", result.Usage)
+		}
+	})
+
+	t.Run("anthropic error event keeps partial usage", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, `data: {"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1}}}`+"\n\n")
+			fmt.Fprint(w, `data: {"type":"error","error":{"message":"overloaded"}}`+"\n\n")
+		}))
+		defer server.Close()
+
+		_, result, err := streamWithEvents(t, NewAnthropicMessagesAdapter(server.Client()), server.URL, nil)
+		requireGatewayError(t, err, v1.ErrorReason_UPSTREAM_STREAM_FAILED, 502, true)
+		if result == nil || result.Usage.InputTokens != 5 || result.Usage.OutputTokens != 1 || !result.Usage.Known() {
+			t.Errorf("result = %+v, want partial 5/1 usage known", result)
+		}
+	})
+}
+
+// TestAdaptersCompleteUsageDetails covers cached/reasoning/cache_creation on
+// non-streaming completions and the usage_known=false marker when the upstream
+// omits usage entirely.
+func TestAdaptersCompleteUsageDetails(t *testing.T) {
+	t.Setenv(testKeyEnv, "test-key")
+
+	t.Run("openai detailed usage", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{
+				"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+				"usage": {"input_tokens": 12, "output_tokens": 5, "input_tokens_details": {"cached_tokens": 4}, "output_tokens_details": {"reasoning_tokens": 2}}
+			}`)
+		}))
+		defer server.Close()
+		completion, err := NewOpenAIResponsesAdapter(server.Client()).Complete(context.Background(), &biz.CompletionRequest{
+			Config:   testModel(server.URL, biz.ProtocolOpenAIResponses),
+			Messages: []biz.PromptMessage{{Role: "user", Content: "hi"}},
+			Timeout:  time.Second,
+		})
+		if err != nil {
+			t.Fatalf("Complete() error = %v", err)
+		}
+		if completion.Usage.CachedTokens != 4 || completion.Usage.ReasoningTokens != 2 || !completion.Usage.Known() {
+			t.Errorf("usage = %+v", completion.Usage)
+		}
+	})
+
+	t.Run("anthropic detailed usage", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{
+				"content": [{"type": "text", "text": "ok"}],
+				"usage": {"input_tokens": 20, "output_tokens": 7, "cache_read_input_tokens": 6, "cache_creation_input_tokens": 2}
+			}`)
+		}))
+		defer server.Close()
+		completion, err := NewAnthropicMessagesAdapter(server.Client()).Complete(context.Background(), &biz.CompletionRequest{
+			Config:   testModel(server.URL, biz.ProtocolAnthropicMessages),
+			Messages: []biz.PromptMessage{{Role: "user", Content: "hi"}},
+			Timeout:  time.Second,
+		})
+		if err != nil {
+			t.Fatalf("Complete() error = %v", err)
+		}
+		if completion.Usage.InputTokens != 20 || completion.Usage.OutputTokens != 7 ||
+			completion.Usage.CachedTokens != 6 || completion.Usage.CacheCreationTokens != 2 || !completion.Usage.Known() {
+			t.Errorf("usage = %+v", completion.Usage)
+		}
+	})
+
+	t.Run("missing usage marks usage_known false", func(t *testing.T) {
+		cases := []struct {
+			body    string
+			adapter func(*http.Client) biz.LLMProvider
+		}{
+			{
+				body:    `{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}`,
+				adapter: NewOpenAIResponsesAdapter,
+			},
+			{
+				body:    `{"content":[{"type":"text","text":"ok"}]}`,
+				adapter: NewAnthropicMessagesAdapter,
+			},
+		}
+		for _, tc := range cases {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, tc.body)
+			}))
+			adapter := tc.adapter(server.Client())
+			completion, err := adapter.Complete(context.Background(), &biz.CompletionRequest{
+				Config:   testModel(server.URL, adapter.Protocol()),
+				Messages: []biz.PromptMessage{{Role: "user", Content: "hi"}},
+				Timeout:  time.Second,
+			})
+			server.Close()
+			if err != nil {
+				t.Fatalf("%s Complete() error = %v", adapter.Protocol(), err)
+			}
+			if completion.Usage.Known() || completion.Usage.InputTokens != 0 || completion.Usage.OutputTokens != 0 {
+				t.Errorf("%s usage = %+v, want usage_known=false", adapter.Protocol(), completion.Usage)
+			}
+		}
+	})
 }

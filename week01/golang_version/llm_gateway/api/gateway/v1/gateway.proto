@@ -13,21 +13,19 @@ option java_outer_classname = "GatewayProto";
 
 // GatewayService exposes the LLM gateway contract.
 //
-// HTTP routes are generated for the unary RPCs. `/v1/llm/stream` is served by
-// a native SSE handler registered in internal/server (Kratos' generated SSE
-// framing is not the `data: {...}` frame the contract requires); StreamLLM is
-// kept here for the gRPC transport.
+// HTTP routes are generated for the unary list RPCs. Both `POST /v1/llm` and
+// `POST /v1/llm/stream` are served by native handlers registered in
+// internal/server: `/v1/llm` dispatches on the `stream` field (JSON for false,
+// SSE for true) and `/v1/llm/stream` is a compatibility alias that always
+// streams. StreamLLM is kept here for the gRPC transport.
 service GatewayService {
-  // CreateLLMResponse performs a non-streaming LLM call.
-  rpc CreateLLMResponse (LLMRequest) returns (LLMResponse) {
-    option (google.api.http) = {
-      post: "/v1/llm"
-      body: "*"
-    };
-  }
+  // CreateLLMResponse performs a non-streaming LLM call. It stays a gRPC
+  // unary RPC; HTTP POST /v1/llm is handled natively so stream=true can be
+  // dispatched to SSE on the same path. This RPC rejects stream=true.
+  rpc CreateLLMResponse (LLMRequest) returns (LLMResponse);
 
   // StreamLLM performs a streaming LLM call over gRPC. HTTP callers use
-  // POST /v1/llm/stream instead.
+  // POST /v1/llm (stream=true) or POST /v1/llm/stream.
   rpc StreamLLM (LLMRequest) returns (stream LLMEvent);
 
   // ListPrompts lists prompt templates from the external template library.
@@ -70,6 +68,7 @@ message PromptSelection {
 }
 
 // LLMRequest is the shared request for /v1/llm and /v1/llm/stream.
+// On POST /v1/llm, stream=true switches the response to SSE on the same path.
 //
 // Validation rules (enforced at the service boundary):
 //   - model must be a configured gateway model name.
@@ -95,9 +94,21 @@ message LLMRequest {
 }
 
 // Usage is the token consumption reported by the upstream provider.
+// cached_tokens / reasoning_tokens / cache_creation_tokens are subsets of
+// input/output reported by the protocols (cost still uses input/output only).
 message Usage {
   int64 input_tokens = 1 [json_name = "input_tokens"];
   int64 output_tokens = 2 [json_name = "output_tokens"];
+  // Responses: input_tokens_details.cached_tokens; Anthropic: cache_read_input_tokens.
+  int64 cached_tokens = 3 [json_name = "cached_tokens"];
+  // Responses: output_tokens_details.reasoning_tokens.
+  int64 reasoning_tokens = 4 [json_name = "reasoning_tokens"];
+  // Anthropic: cache_creation_input_tokens.
+  int64 cache_creation_tokens = 5 [json_name = "cache_creation_tokens"];
+  // False when the upstream did not report usage at all (counters are zero
+  // placeholders, not a reported zero). Partial stream failures keep true with
+  // the fields the upstream had already reported.
+  bool usage_known = 6 [json_name = "usage_known"];
 }
 
 // LLMResponse is the reply of a non-streaming LLM call.
@@ -150,6 +161,10 @@ message CallTrace {
   // success or failed.
   string status = 14;
   string error_code = 15 [json_name = "error_code"];
+  int64 cached_tokens = 16 [json_name = "cached_tokens"];
+  int64 reasoning_tokens = 17 [json_name = "reasoning_tokens"];
+  int64 cache_creation_tokens = 18 [json_name = "cache_creation_tokens"];
+  bool usage_known = 19 [json_name = "usage_known"];
 }
 
 // CallTraceSet is the response of ListTraces.
@@ -195,6 +210,11 @@ message MetricsBucket {
   optional double avg_first_token_latency_ms = 9 [json_name = "avg_first_token_latency_ms"];
   // Failed call counts keyed by error code.
   map<string, int64> errors = 10;
+  int64 cached_tokens = 11 [json_name = "cached_tokens"];
+  int64 reasoning_tokens = 12 [json_name = "reasoning_tokens"];
+  int64 cache_creation_tokens = 13 [json_name = "cache_creation_tokens"];
+  // Calls whose upstream did not report usage (usage_known=false).
+  int64 unknown_usage_calls = 14 [json_name = "unknown_usage_calls"];
 }
 
 // MetricsSummary is the response of GetMetrics.

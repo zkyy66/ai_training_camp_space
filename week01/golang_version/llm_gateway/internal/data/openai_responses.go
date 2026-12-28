@@ -13,8 +13,10 @@ import (
 //   - input: `input` message array (system messages are allowed in the array)
 //   - structured output: `text.format = {"type":"json_schema",...}`
 //   - stream: `response.output_text.delta` / `response.completed` /
-//     `response.failed`
-//   - usage: `input_tokens` / `output_tokens`
+//     `response.failed` / `response.incomplete`; `response.completed` is the
+//     only success terminal
+//   - usage: `input_tokens` / `output_tokens` plus
+//     `input_tokens_details.cached_tokens` / `output_tokens_details.reasoning_tokens`
 //
 // Both DeepSeek models emit reasoning blocks by default, so only output items
 // of type "message" with content of type "output_text" are extracted.
@@ -75,9 +77,19 @@ type responsesPayload struct {
 	Instructions string                  `json:"instructions,omitempty"`
 }
 
+type responsesInputTokensDetails struct {
+	CachedTokens int64 `json:"cached_tokens"`
+}
+
+type responsesOutputTokensDetails struct {
+	ReasoningTokens int64 `json:"reasoning_tokens"`
+}
+
 type responsesUsage struct {
-	InputTokens  int64 `json:"input_tokens"`
-	OutputTokens int64 `json:"output_tokens"`
+	InputTokens         *int64                        `json:"input_tokens"`
+	OutputTokens        *int64                        `json:"output_tokens"`
+	InputTokensDetails  *responsesInputTokensDetails  `json:"input_tokens_details"`
+	OutputTokensDetails *responsesOutputTokensDetails `json:"output_tokens_details"`
 }
 
 type responsesContent struct {
@@ -103,6 +115,9 @@ type responsesStreamEvent struct {
 		Error *struct {
 			Message string `json:"message"`
 		} `json:"error"`
+		IncompleteDetails *struct {
+			Reason string `json:"reason"`
+		} `json:"incomplete_details"`
 	} `json:"response"`
 }
 
@@ -136,10 +151,17 @@ func (a *OpenAIResponsesAdapter) payload(
 }
 
 func usageFromResponses(raw *responsesUsage) biz.Usage {
-	if raw == nil {
-		return biz.Usage{}
+	if raw == nil || raw.InputTokens == nil || raw.OutputTokens == nil {
+		return biz.UnknownUsage()
 	}
-	return biz.Usage{InputTokens: raw.InputTokens, OutputTokens: raw.OutputTokens}
+	usage := biz.Usage{InputTokens: *raw.InputTokens, OutputTokens: *raw.OutputTokens}
+	if raw.InputTokensDetails != nil {
+		usage.CachedTokens = raw.InputTokensDetails.CachedTokens
+	}
+	if raw.OutputTokensDetails != nil {
+		usage.ReasoningTokens = raw.OutputTokensDetails.ReasoningTokens
+	}
+	return usage
 }
 
 // Complete implements biz.LLMProvider.
@@ -194,7 +216,8 @@ func (a *OpenAIResponsesAdapter) Stream(
 		return nil, err
 	}
 	timer := newFirstTokenTimer()
-	var usage biz.Usage
+	usage := biz.UnknownUsage()
+	sawTerminal := false
 	err = streamSSE(
 		ctx,
 		a.client,
@@ -218,7 +241,19 @@ func (a *OpenAIResponsesAdapter) Stream(
 				}
 			case "response.completed":
 				usage = usageFromResponses(event.Response.Usage)
+				sawTerminal = true
+			case "response.incomplete":
+				// The upstream explicitly reported an incomplete response
+				// (for example max_output_tokens); it is not a success.
+				message := "上游响应不完整"
+				if event.Response.IncompleteDetails != nil && event.Response.IncompleteDetails.Reason != "" {
+					message += ": " + event.Response.IncompleteDetails.Reason
+				}
+				return biz.UpstreamStreamIncomplete(message)
 			case "response.failed":
+				if event.Response.Usage != nil {
+					usage = usageFromResponses(event.Response.Usage)
+				}
 				message := "上游流式响应失败"
 				if event.Response.Error != nil && event.Response.Error.Message != "" {
 					message = event.Response.Error.Message
@@ -229,7 +264,12 @@ func (a *OpenAIResponsesAdapter) Stream(
 		},
 	)
 	if err != nil {
-		return nil, err
+		return &biz.StreamResult{Usage: usage, FirstTokenLatencyMs: timer.firstMs}, err
+	}
+	if !sawTerminal {
+		// EOF without response.completed (disconnect / truncated stream).
+		return &biz.StreamResult{Usage: usage, FirstTokenLatencyMs: timer.firstMs},
+			biz.UpstreamStreamIncomplete("上游流在成功终态 response.completed 之前结束")
 	}
 	return &biz.StreamResult{Usage: usage, FirstTokenLatencyMs: timer.firstMs}, nil
 }

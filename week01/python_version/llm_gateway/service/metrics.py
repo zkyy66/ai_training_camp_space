@@ -10,7 +10,11 @@ def _bucket() -> dict[str, Any]:
         "failed": 0,
         "input_tokens": 0,
         "output_tokens": 0,
+        "cached_tokens": 0,
+        "reasoning_tokens": 0,
+        "cache_creation_tokens": 0,
         "total_tokens": 0,
+        "unknown_usage_calls": 0,
         "cost_usd": 0.0,
         "latency_ms_sum": 0,
         "ttft_ms_sum": 0,
@@ -28,7 +32,11 @@ def _finalize(bucket: dict[str, Any]) -> dict[str, Any]:
         "failed": bucket["failed"],
         "input_tokens": bucket["input_tokens"],
         "output_tokens": bucket["output_tokens"],
+        "cached_tokens": bucket["cached_tokens"],
+        "reasoning_tokens": bucket["reasoning_tokens"],
+        "cache_creation_tokens": bucket["cache_creation_tokens"],
         "total_tokens": bucket["total_tokens"],
+        "unknown_usage_calls": bucket["unknown_usage_calls"],
         "cost_usd": round(bucket["cost_usd"], 6),
         "avg_latency_ms": round(bucket["latency_ms_sum"] / calls, 1) if calls else None,
         "avg_first_token_latency_ms": (
@@ -69,7 +77,12 @@ def get_metrics() -> dict[str, Any]:
                     bucket["errors"][trace.error_code] += 1
             bucket["input_tokens"] += trace.input_tokens
             bucket["output_tokens"] += trace.output_tokens
+            bucket["cached_tokens"] += trace.cached_tokens
+            bucket["reasoning_tokens"] += trace.reasoning_tokens
+            bucket["cache_creation_tokens"] += trace.cache_creation_tokens
             bucket["total_tokens"] += trace.input_tokens + trace.output_tokens
+            if not trace.usage_known:
+                bucket["unknown_usage_calls"] += 1
             bucket["cost_usd"] += trace.cost_usd
             bucket["latency_ms_sum"] += trace.latency_ms
             if trace.first_token_latency_ms is not None:

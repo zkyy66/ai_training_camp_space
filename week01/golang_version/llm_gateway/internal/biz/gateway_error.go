@@ -52,6 +52,7 @@ var errorCatalog = map[v1.ErrorReason]errorSpec{
 	v1.ErrorReason_UPSTREAM_SERVER_ERROR:         {status: 502, retryable: true},
 	v1.ErrorReason_UPSTREAM_BAD_REQUEST:          {status: 400},
 	v1.ErrorReason_UPSTREAM_STREAM_FAILED:        {status: 502, retryable: true},
+	v1.ErrorReason_UPSTREAM_STREAM_INCOMPLETE:    {status: 502, retryable: true},
 	v1.ErrorReason_INVALID_JSON:                  {status: 502},
 	v1.ErrorReason_SCHEMA_VALIDATION_FAILED:      {status: 502},
 	v1.ErrorReason_GATEWAY_MISCONFIGURED:         {status: 503},
@@ -123,6 +124,12 @@ func UpstreamBadRequest(status int, message string) *GatewayError {
 // UpstreamStreamFailed normalizes an error event inside an upstream stream.
 func UpstreamStreamFailed(message string) *GatewayError {
 	return NewGatewayError(v1.ErrorReason_UPSTREAM_STREAM_FAILED, message)
+}
+
+// UpstreamStreamIncomplete reports an upstream stream that ended (EOF or
+// response.incomplete) before its success terminal event.
+func UpstreamStreamIncomplete(message string) *GatewayError {
+	return NewGatewayError(v1.ErrorReason_UPSTREAM_STREAM_INCOMPLETE, message)
 }
 
 // InvalidRequest reports a malformed or out-of-range request parameter.

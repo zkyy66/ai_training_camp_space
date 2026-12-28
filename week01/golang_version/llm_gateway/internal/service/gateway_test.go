@@ -17,9 +17,11 @@ import (
 )
 
 type stubProvider struct {
-	protocol biz.Protocol
-	fn       func(ctx context.Context, req *biz.CompletionRequest) (*biz.Completion, error)
-	lastReq  *biz.CompletionRequest
+	protocol   biz.Protocol
+	fn         func(ctx context.Context, req *biz.CompletionRequest) (*biz.Completion, error)
+	streamFn   func(ctx context.Context, req *biz.CompletionRequest, onDelta func(string) error) (*biz.StreamResult, error)
+	lastReq    *biz.CompletionRequest
+	streamUsed bool
 }
 
 func (p *stubProvider) Protocol() biz.Protocol { return p.protocol }
@@ -32,7 +34,11 @@ func (p *stubProvider) Complete(ctx context.Context, req *biz.CompletionRequest)
 	return &biz.Completion{Content: "ok", Usage: biz.Usage{InputTokens: 10, OutputTokens: 5}}, nil
 }
 
-func (p *stubProvider) Stream(context.Context, *biz.CompletionRequest, func(string) error) (*biz.StreamResult, error) {
+func (p *stubProvider) Stream(ctx context.Context, req *biz.CompletionRequest, onDelta func(string) error) (*biz.StreamResult, error) {
+	p.streamUsed = true
+	if p.streamFn != nil {
+		return p.streamFn(ctx, req, onDelta)
+	}
 	return nil, errors.New("not implemented")
 }
 
@@ -171,24 +177,6 @@ func TestDecodeLLMRequestValidation(t *testing.T) {
 			name:       "timeout over max",
 			mutate:     func(r *v1.LLMRequest) { over := 120.5; r.TimeoutSeconds = &over },
 			wantCode:   "invalid_request",
-			wantStatus: 400,
-		},
-		{
-			name: "stream with schema",
-			mutate: func(r *v1.LLMRequest) {
-				r.Stream = true
-				r.ResponseSchema = mustStruct(t, personSchema)
-			},
-			wantCode:   "unsupported_combination",
-			wantStatus: 400,
-		},
-		{
-			name: "stream with response_format alias",
-			mutate: func(r *v1.LLMRequest) {
-				r.Stream = true
-				r.ResponseFormat = mustStruct(t, map[string]any{"type": "object"})
-			},
-			wantCode:   "unsupported_combination",
 			wantStatus: 400,
 		},
 		{
@@ -443,3 +431,144 @@ func TestListPromptsAndTracesAndMetrics(t *testing.T) {
 }
 
 func stringPtr(s string) *string { return &s }
+
+// TestStreamEventsRejectsSchemaPreflight: the stream+schema combination is
+// rejected in the shared stream preflight (before any frame/provider call), so
+// both the unified entry point and the /v1/llm/stream alias hit the same path.
+func TestStreamEventsRejectsSchemaPreflight(t *testing.T) {
+	provider := &stubProvider{protocol: biz.ProtocolOpenAIResponses}
+	gw := newTestGateway(t, provider)
+
+	for _, tc := range []struct {
+		name  string
+		apply func(*v1.LLMRequest)
+	}{
+		{
+			name: "response_schema",
+			apply: func(r *v1.LLMRequest) {
+				r.Stream = true
+				r.ResponseSchema = mustStruct(t, map[string]any{"type": "object"})
+			},
+		},
+		{
+			name: "response_format alias",
+			apply: func(r *v1.LLMRequest) {
+				r.Stream = true
+				r.ResponseFormat = mustStruct(t, map[string]any{"type": "object"})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := validRequest()
+			tc.apply(req)
+			emitted := 0
+			err := gw.StreamEvents(context.Background(), req, func(*v1.LLMEvent) error {
+				emitted++
+				return nil
+			})
+			requireCode(t, err, "unsupported_combination", 400)
+			if emitted != 0 {
+				t.Errorf("emitted = %d, want 0", emitted)
+			}
+			if provider.streamUsed {
+				t.Error("provider.Stream must not be called when preflight rejects the request")
+			}
+		})
+	}
+}
+
+func TestStreamEventsMapsUsageDimensions(t *testing.T) {
+	ttft := int64(42)
+	provider := &stubProvider{
+		protocol: biz.ProtocolOpenAIResponses,
+		streamFn: func(_ context.Context, _ *biz.CompletionRequest, onDelta func(string) error) (*biz.StreamResult, error) {
+			if err := onDelta("hi"); err != nil {
+				return nil, err
+			}
+			return &biz.StreamResult{
+				Usage: biz.Usage{
+					InputTokens:         12,
+					OutputTokens:        6,
+					CachedTokens:        3,
+					ReasoningTokens:     2,
+					CacheCreationTokens: 1,
+				},
+				FirstTokenLatencyMs: &ttft,
+			}, nil
+		},
+	}
+	gw := newTestGateway(t, provider)
+	req := validRequest()
+	req.Stream = true
+	var events []*v1.LLMEvent
+	err := gw.StreamEvents(context.Background(), req, func(event *v1.LLMEvent) error {
+		events = append(events, event)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamEvents() error = %v", err)
+	}
+	completed := events[len(events)-1]
+	if completed.GetType() != "response.completed" {
+		t.Fatalf("completed event = %+v", completed)
+	}
+	usage := completed.GetUsage()
+	if usage.GetInputTokens() != 12 || usage.GetOutputTokens() != 6 ||
+		usage.GetCachedTokens() != 3 || usage.GetReasoningTokens() != 2 ||
+		usage.GetCacheCreationTokens() != 1 || !usage.GetUsageKnown() {
+		t.Errorf("usage = %+v", usage)
+	}
+
+	traces, err := gw.ListTraces(context.Background(), &v1.ListTracesRequest{})
+	if err != nil {
+		t.Fatalf("ListTraces() error = %v", err)
+	}
+	trace := traces.GetTraces()[0]
+	if trace.GetCachedTokens() != 3 || trace.GetReasoningTokens() != 2 ||
+		trace.GetCacheCreationTokens() != 1 || !trace.GetUsageKnown() {
+		t.Errorf("trace = %+v", trace)
+	}
+
+	metrics, err := gw.GetMetrics(context.Background(), &v1.GetMetricsRequest{})
+	if err != nil {
+		t.Fatalf("GetMetrics() error = %v", err)
+	}
+	if metrics.GetTotals().GetCachedTokens() != 3 || metrics.GetTotals().GetUnknownUsageCalls() != 0 {
+		t.Errorf("metrics totals = %+v", metrics.GetTotals())
+	}
+}
+
+func TestStreamEventsMapsUnknownUsage(t *testing.T) {
+	provider := &stubProvider{
+		protocol: biz.ProtocolOpenAIResponses,
+		streamFn: func(_ context.Context, _ *biz.CompletionRequest, onDelta func(string) error) (*biz.StreamResult, error) {
+			if err := onDelta("hi"); err != nil {
+				return nil, err
+			}
+			return &biz.StreamResult{Usage: biz.UnknownUsage()}, nil
+		},
+	}
+	gw := newTestGateway(t, provider)
+	req := validRequest()
+	req.Stream = true
+	var completed *v1.LLMEvent
+	err := gw.StreamEvents(context.Background(), req, func(event *v1.LLMEvent) error {
+		if event.GetType() == "response.completed" {
+			completed = event
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamEvents() error = %v", err)
+	}
+	if completed == nil || completed.GetUsage().GetUsageKnown() {
+		t.Errorf("completed usage = %+v, want usage_known=false", completed.GetUsage())
+	}
+	metrics, err := gw.GetMetrics(context.Background(), &v1.GetMetricsRequest{})
+	if err != nil {
+		t.Fatalf("GetMetrics() error = %v", err)
+	}
+	if metrics.GetTotals().GetUnknownUsageCalls() != 1 {
+		t.Errorf("unknown_usage_calls = %d, want 1", metrics.GetTotals().GetUnknownUsageCalls())
+	}
+}

@@ -34,6 +34,9 @@ enum ErrorReason {
   UPSTREAM_SERVER_ERROR = 12;
   UPSTREAM_BAD_REQUEST = 13;
   UPSTREAM_STREAM_FAILED = 14;
+  // The upstream stream ended (EOF or response.incomplete) before its success
+  // terminal event (response.completed / message_stop).
+  UPSTREAM_STREAM_INCOMPLETE = 20;
 
   // Structured output failures.
   INVALID_JSON = 15;

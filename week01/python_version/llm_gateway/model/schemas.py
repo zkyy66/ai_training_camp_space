@@ -51,14 +51,26 @@ class LLMRequest(BaseModel):
                 raise ValueError("response_schema 与 response_format 不能同时指定不同内容")
             self.response_schema = fmt
             self.response_format = None
-        if self.stream and self.response_schema is not None:
-            raise ValueError("stream 与 response_schema 不能同时使用")
         return self
 
 class Usage(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    input_tokens:int = Field(ge=0)
-    output_tokens:int = Field(ge=0)
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+    # Subsets of input/output reported by upstream protocols. cache_* is part of
+    # input_tokens, reasoning_tokens is part of output_tokens; they are split
+    # dimensions, not additive ones, so cost still uses input/output only.
+    cached_tokens: int = Field(default=0, ge=0)
+    reasoning_tokens: int = Field(default=0, ge=0)
+    cache_creation_tokens: int = Field(default=0, ge=0)
+    # False means the upstream did not report usage at all; the counters are 0
+    # placeholders in that case, not a reported zero. Partial stream failures
+    # keep usage_known=True with the fields the upstream already reported.
+    usage_known: bool = True
+
+    @classmethod
+    def unknown(cls) -> "Usage":
+        return cls(input_tokens=0, output_tokens=0, usage_known=False)
 
 class LLMResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -80,6 +92,10 @@ class CallTrace(BaseModel):
     prompt_version: str | None = None
     input_tokens: int = Field(ge=0)
     output_tokens: int = Field(ge=0)
+    cached_tokens: int = Field(default=0, ge=0)
+    reasoning_tokens: int = Field(default=0, ge=0)
+    cache_creation_tokens: int = Field(default=0, ge=0)
+    usage_known: bool = True
     cost_usd: float = Field(ge=0)
     latency_ms: int = Field(ge=0)
     first_token_latency_ms: int | None = None

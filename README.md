@@ -13,8 +13,8 @@ AI 训练空间：每周一道训练题，用不同语言各实现一遍，重�
 week01/
 ├── practice_exercises.md    第 1 周题目：LLM API、Prompt 与结构化输出
 ├── README.md                双版本总览：项目流程 / 架构 / 差异 / 快速开始
-├── python_version/llm_gateway/   Python 版（FastAPI，验收 19/19）
-└── golang_version/llm_gateway/   Go 版（Kratos v3，验收 25/25，单测 58 项）
+├── python_version/llm_gateway/   Python 版（FastAPI，验收 24/24，单测 19 项）
+└── golang_version/llm_gateway/   Go 版（Kratos v3，验收 32/32，单测 76 项通过）
 ```
 
 ## 运行前置：在各自项目目录新建 `.env`
